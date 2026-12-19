@@ -259,10 +259,10 @@ class QuestQuery {
     if (this.stopped) return;
     const generation = ++this.generation;
     this.focusGeneration++;
-    this.input = { ...next, filter: { ...next.filter, space_ids: [...(next.filter.space_ids ?? [])], quest_ids: next.filter.quest_ids?.map(this.id) } };
-    const request = this.input;
+    const request = { ...next, filter: { ...next.filter, space_ids: [...(next.filter.space_ids ?? [])], quest_ids: next.filter.quest_ids?.map(this.id) }, page: next.page ? { ...next.page } : next.page };
+    if (!this.loaded.value || this.error.value || !this.hasInput(request)) this.clear();
+    this.input = request;
     const rank = this.rank();
-    this.clear();
     this.loading.value = true;
     this.error.value = null;
     try {
@@ -284,11 +284,20 @@ class QuestQuery {
         this.clear();
       }
     } finally {
-      if (generation === this.generation) {
-        this.loading.value = false;
-        void this.spaces.listStatus();
-      }
+      if (!this.stopped && generation === this.generation) this.loading.value = false;
+      if (!this.stopped) void this.spaces.listStatus();
     }
+  }
+
+  private hasInput(next: ListQuestsInput): boolean {
+    const current = this.input;
+    return JSON.stringify(current.filter.space_ids) === JSON.stringify(next.filter.space_ids) &&
+      JSON.stringify(current.filter.quest_ids) === JSON.stringify(next.filter.quest_ids) &&
+      current.filter.status === next.filter.status && current.filter.deleted === next.filter.deleted &&
+      current.filter.text === next.filter.text && current.order_by === next.order_by &&
+      (current.page == null || next.page == null
+        ? current.page === next.page
+        : current.page.page_size === next.page.page_size && current.page.page_token === next.page.page_token);
   }
 
   async start() {
@@ -333,6 +342,7 @@ export const useQuestStore = defineStore("quest", () => {
   const query = new QuestQuery(invoke, completeWrites, questId, () => moveGeneration,
     () => !router || router.currentRoute.value.path === "/main", spaceStore);
   const { quests, activeQuests, historyQuests, pendingMove, activeQuest, loaded, loading, error } = query;
+  const ready = computed(() => loaded.value && !loading.value && !error.value);
   function listQuests(next?: ListQuestsInput) {
     deletedGeneration++;
     deletedLoaded.value = false;
@@ -648,7 +658,7 @@ export const useQuestStore = defineStore("quest", () => {
   });
 
   return {
-    quests, activeQuests, historyQuests, activeQuest, deletedQuests, deletedLoaded, loaded, loading, error,
+    quests, activeQuests, historyQuests, activeQuest, deletedQuests, deletedLoaded, loaded, loading, error, ready,
     listQuests, startQuests, listDeletedQuests, findFocus, createQuest, updateQuest, moveQuest,
     completeOpenDays, setFocus, deleteQuest, restoreQuest, listQuestHistory,
     questId, questKey, currentQuestId, currentQuestSource,

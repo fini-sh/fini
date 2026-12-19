@@ -40,6 +40,7 @@ function baseQuest(overrides: Partial<Quest> = {}): Quest {
 }
 function mockQuestStore() {
   const store = {
+    loaded: true, loading: false, error: null, ready: true,
     questKey: questRowKey,
     activeQuest: null, updateQuest: jest.fn().mockResolvedValue(undefined), completeOpenDays: jest.fn().mockResolvedValue(undefined),
     setFocus: jest.fn().mockResolvedValue(undefined), deleteQuest: jest.fn().mockResolvedValue(undefined),

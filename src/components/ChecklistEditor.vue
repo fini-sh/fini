@@ -37,6 +37,7 @@ const renderFlags = computed(() => ({
   readonly: props.mode === ChecklistMode.Readonly,
 }));
 function updateItems(items: ChecklistItem[], checked = false) {
+  if (props.disabled) return;
   draftItems.value = items;
   pendingItems.push(items.map((item) => ({ ...item })));
   emit("update:items", items);

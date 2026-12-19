@@ -29,6 +29,7 @@ const renderFlags = computed(() => ({
 const renderLists = computed(() => ({ values: values.value, fields }));
 watch([() => props.quest.id, field], listHistory, { immediate: true });
 async function listHistory() {
+  if (!store.ready) return;
   const read = ++generation;
   loading.value = true;
   error.value = null;
@@ -46,6 +47,7 @@ function fieldText(quest: Quest): string {
   return quest[field.value] ?? "No value";
 }
 async function updateField(value: Quest) {
+  if (!store.ready) return;
   const id = props.quest.id;
   const key = field.value;
   loading.value = true;
@@ -66,7 +68,7 @@ function closeHistory() { emit("close"); }
   <section class="rounded-lg bg-base-200 p-3" aria-label="Field history" @click.stop>
     <div class="mb-2 flex items-center gap-2">
       <h3 class="flex-1 text-sm font-semibold">History</h3>
-      <select v-model="field" class="select select-bordered select-sm" aria-label="History field" :disabled="loading">
+      <select v-model="field" class="select select-bordered select-sm" aria-label="History field" :disabled="loading || !store.ready">
         <option v-for="entry in renderLists.fields" :key="entry.key" :value="entry.key">{{ entry.label }}</option>
       </select>
       <button type="button" class="btn btn-ghost btn-sm" @click="closeHistory">Close</button>
@@ -78,7 +80,7 @@ function closeHistory() { emit("close"); }
     <ul class="flex max-h-64 flex-col gap-2 overflow-auto">
       <li v-for="(value, index) in renderLists.values" :key="index" class="flex items-start gap-2 rounded bg-base-100 p-2">
         <pre class="min-w-0 flex-1 whitespace-pre-wrap break-words text-xs">{{ fieldText(value) }}</pre>
-        <button type="button" class="btn btn-sm" :disabled="loading" @click="updateField(value)">Restore</button>
+        <button type="button" class="btn btn-sm" :disabled="loading || !store.ready" @click="updateField(value)">Restore</button>
       </li>
     </ul>
   </section>

@@ -21,6 +21,7 @@ function baseQuest(overrides: Partial<Quest> = {}): Quest {
 const defaultProps = { spaceName: "Personal" };
 
 function editor(overrides: Partial<Quest> = {}, isRecurring = false) {
+  useQuestStore().loaded = true;
   return mount(QuestEditor, {
     props: { ...defaultProps, quest: baseQuest({ is_checklist: true, description: "- [ ] headphones\n- [x] key fob", ...overrides }), isRecurring },
   });

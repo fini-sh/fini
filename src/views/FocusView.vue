@@ -75,7 +75,7 @@ function start() { void store.startQuests(); }
 const renderFlags = computed(() => ({
   error: !!store.error,
   loading: store.loading || (!store.loaded && !store.error),
-  ready: store.loaded && !store.loading && !store.error,
+  ready: store.loaded && !store.error,
   focus: !!activeQuest.value,
   backlog: backlog.value.length > 0,
 }));
@@ -86,16 +86,16 @@ const renderFlags = computed(() => ({
     <div v-if="renderFlags.error" class="alert alert-error" role="alert"><span>Cannot read quests. {{ store.error }}</span><button type="button" class="btn btn-sm" @click="start">Start again</button></div>
     <p v-else-if="renderFlags.loading" class="flex items-center gap-2 text-sm" role="status"><span class="loading loading-spinner loading-sm" />Reading quests…</p>
 
-    <template v-if="renderFlags.ready">
+    <fieldset v-if="renderFlags.ready" class="contents" :disabled="!store.ready">
       <section>
-        <ActiveQuestPanel v-if="renderFlags.focus" :quest="activeQuest!" />
+        <ActiveQuestPanel v-if="renderFlags.focus" :key="store.questKey(activeQuest!)" :quest="activeQuest!" />
         <p v-else class="text-sm opacity-40">No active quest.</p>
       </section>
 
       <section v-if="renderFlags.backlog">
         <QuestList :quests="backlog" reorderable />
       </section>
-    </template>
+    </fieldset>
     <section>
       <NewQuestForm />
     </section>
