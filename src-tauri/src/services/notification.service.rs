@@ -328,22 +328,13 @@ pub fn schedule_reminder(
     }
 }
 
-/// Show a past-due reminder as an OS notification, also when the app has focus.
-pub fn show_reminder(app: &AppHandle, reminder: &Reminder, quest: &Quest, scheduled_space: &Space) {
-    #[cfg(not(mobile))]
-    let (quest, space) = {
-        let Some(service) = app.try_state::<Arc<ReminderService>>() else {
-            return;
-        };
-        let Ok(Some(context)) = service.notification_target(app, reminder, quest) else {
-            return;
-        };
-        context
-    };
-    #[cfg(not(mobile))]
-    let _ = scheduled_space;
-    #[cfg(mobile)]
-    let space = scheduled_space;
+/// Show an already checked reminder without importing source data.
+pub(crate) fn show_reminder_data(
+    app: &AppHandle,
+    reminder: &Reminder,
+    quest: &Quest,
+    space: &Space,
+) {
     let body = format!("{} · {}", quest.title, space.name);
     #[cfg(target_os = "linux")]
     show_linux(app, &reminder.id, &quest.id, &body);

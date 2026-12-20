@@ -77,6 +77,91 @@ impl SpaceState {
         Ok(state)
     }
 
+    pub fn publish_selected(&self, after: &Self, bus: &EventBus, ids: &[String]) {
+        let notification_order = Some(bus.create_notification_order());
+        let changed: BTreeSet<_> = self
+            .quests
+            .keys()
+            .chain(after.quests.keys())
+            .filter(|id| self.quests.get(*id) != after.quests.get(*id))
+            .cloned()
+            .collect();
+        let mut changed: Vec<_> = changed.into_iter().collect();
+        changed.sort_by_key(|id| {
+            after
+                .quests
+                .get(id)
+                .is_some_and(|(quest, _)| quest.deleted_at.is_none() && quest.moved_to.is_none())
+        });
+        for quest_id in changed {
+            bus.publish(Event::QuestSourceUpdated {
+                quest_id,
+                space_ids: ids.to_vec(),
+                notification_order,
+            });
+        }
+    }
+
+    pub fn publish_reminder_moves(
+        &self,
+        after: &Self,
+        bus: &EventBus,
+        published: &BTreeSet<String>,
+    ) {
+        let previous: BTreeMap<_, _> = self
+            .reminders
+            .values()
+            .flatten()
+            .map(|row| (row.id.clone(), row))
+            .collect();
+        let mut sources: BTreeMap<String, Vec<Reminder>> = BTreeMap::new();
+        let mut destinations = BTreeSet::new();
+        for row in after.reminders.values().flatten() {
+            if let Some(old) = previous.get(&row.id) {
+                if old.quest_id != row.quest_id {
+                    sources
+                        .entry(old.quest_id.clone())
+                        .or_default()
+                        .push((**old).clone());
+                    destinations.insert(row.quest_id.clone());
+                }
+            }
+        }
+        if sources.is_empty() {
+            return;
+        }
+        let notification_order = Some(bus.create_notification_order());
+        for (quest_id, reminders) in sources {
+            if published.contains(&quest_id) {
+                continue;
+            }
+            bus.publish(Event::QuestDeleted {
+                quest_id,
+                reminders,
+                notification_order,
+            });
+        }
+        for quest_id in destinations {
+            let has_cancelled_reminders = after.reminders.get(&quest_id).is_some_and(|reminders| {
+                reminders.iter().any(|row| {
+                    previous.get(&row.id).is_some_and(|old| {
+                        old.quest_id != row.quest_id && !published.contains(&old.quest_id)
+                    })
+                })
+            });
+            if published.contains(&quest_id) && !has_cancelled_reminders {
+                continue;
+            }
+            if let Some((quest, _)) = after.quests.get(&quest_id) {
+                bus.publish(Event::QuestSourceUpdated {
+                    quest_id,
+                    space_ids: vec![quest.space_id.clone()],
+                    notification_order,
+                });
+            }
+        }
+    }
+
     pub fn publish(&self, after: &Self, bus: &EventBus, space_deleted: bool) -> BTreeSet<String> {
         self.publish_notifications(
             after,

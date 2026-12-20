@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 #[cfg(any(feature = "ui-plane", test))]
 use tauri::AppHandle;
-#[cfg(all(any(feature = "ui-plane", test), not(mobile)))]
+#[cfg(any(feature = "ui-plane", test))]
 use tauri::Manager;
 
 use crate::models::{CreateReminderInput, Quest, Reminder, UpdateReminderInput};
@@ -576,14 +576,23 @@ impl ReminderService {
         expected: &Reminder,
         target: &Quest,
     ) -> Result<Option<(Quest, crate::models::Space)>, String> {
-        use crate::models::{parse_period_key, RepeatingQuest};
-
         if self.space_ids.is_empty() {
             return self
                 .scoped(std::slice::from_ref(&target.space_id))?
                 .notification_target(app, expected, target);
         }
         self.import_notification_data(app)?;
+        self.notification_target_data(expected, target)
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    fn notification_target_data(
+        &self,
+        expected: &Reminder,
+        target: &Quest,
+    ) -> Result<Option<(Quest, crate::models::Space)>, String> {
+        use crate::models::{parse_period_key, RepeatingQuest};
+
         let current = self.reminders.get(&expected.id)?;
         if current.quest_id != expected.quest_id
             || current.kind != expected.kind
@@ -725,12 +734,6 @@ impl ReminderService {
         self.cancel_notifications(app, quest_id, &[])
     }
 
-    #[cfg(any(feature = "ui-plane", test))]
-    pub fn delete_reminders(&self, app: &AppHandle, quest_id: &str) -> Result<(), String> {
-        self.cancel_quest_notifications(app, quest_id)?;
-        self.delete_quest_reminders(quest_id)
-    }
-
     /// Schedule current rows. Keep accepted snoozes while their target is unchanged.
     #[cfg(any(feature = "ui-plane", test))]
     pub fn schedule_reminders(&self, app: &AppHandle, quest_id: &str) -> Result<(), String> {
@@ -818,37 +821,46 @@ impl ReminderService {
     }
 
     #[cfg(any(feature = "ui-plane", test))]
-    pub(crate) fn schedule_reminder(
+    fn with_source_write<T>(
         &self,
         app: &AppHandle,
-        row: &Reminder,
-        snoozed: bool,
+        write: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        use crate::services::space_sync_service::SpaceSyncService;
+
+        if let Some(sync) = app.try_state::<Arc<SpaceSyncService>>() {
+            sync.with_source_write(write)
+        } else {
+            write()
+        }
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    fn show_missed_reminders(
+        &self,
+        app: &AppHandle,
+        notifications: Vec<(Reminder, Quest, crate::models::Space, bool)>,
     ) -> Result<(), String> {
-        if !self.is_running() {
-            return Err("reminder service is stopped".into());
-        }
-        let Some(stored) = self.docs.get_quest(&row.quest_id)? else {
-            return self.cancel_quest_notifications(app, &row.quest_id);
-        };
-        if stored.deleted_at.is_some() {
-            return self.cancel_quest_notifications(app, &stored.id);
-        }
-        let (stored, space) = self.quests.get_quest_space(&row.quest_id)?;
-        if stored.status != "active"
-            || (stored.due.is_none() && !self.quests.is_repeating(&stored.id)?)
-        {
-            return self.delete_reminders(app, &stored.id);
-        }
-        // A snooze owns this reminder's timer and must not also fire the base alarm.
-        if snoozed {
-            return Ok(());
-        }
-        let reminder = self.reminders.get(&row.id)?;
-        let now = chrono::Utc::now();
-        if let Some(quest) = self.quests.missed_reminder_occurrence(&stored, |day| {
-            reminder.moment(day).is_some_and(|at| at <= now)
-        })? {
-            if let Some((quest, space)) = self.notification_target(app, &reminder, &quest)? {
+        let mut shown = HashSet::new();
+        for (reminder, quest, _, cleanup) in notifications {
+            if !shown.insert(reminder.id.clone()) {
+                continue;
+            }
+            self.with_source_write(app, || {
+                if !self.is_running() {
+                    return Err("reminder service is stopped".into());
+                }
+                if !self
+                    .reminders
+                    .stored_reminders(&reminder.quest_id)?
+                    .iter()
+                    .any(|row| row.id == reminder.id)
+                {
+                    return Ok(());
+                }
+                let Some((quest, space)) = self.notification_target_data(&reminder, &quest)? else {
+                    return Ok(());
+                };
                 if !self.has_focus_history(&quest, &reminder)? {
                     if let Some(at) = reminder.moment(&quest) {
                         let at = at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -858,8 +870,80 @@ impl ReminderService {
                             "reminder",
                             Some(&at),
                         )?;
-                        notification::show_reminder(app, &reminder, &quest, &space);
+                        notification::show_reminder_data(app, &reminder, &quest, &space);
                     }
+                }
+                Ok(())
+            })?;
+            if cleanup {
+                self.with_source_write(app, || {
+                    self.schedule_reminder_data(app, &reminder, &mut Vec::new(), false)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    fn schedule_reminder_data(
+        &self,
+        app: &AppHandle,
+        row: &Reminder,
+        notifications: &mut Vec<(Reminder, Quest, crate::models::Space, bool)>,
+        show_missed: bool,
+    ) -> Result<(), String> {
+        use diesel::prelude::*;
+
+        let mut imports = self
+            .notification_rows
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if !self.is_running() {
+            return Err("reminder service is stopped".into());
+        }
+        let Some(stored) = self.docs.get_quest(&row.quest_id)? else {
+            imports.remove(&row.quest_id);
+            return self.cancel_notification_rows(app, &row.quest_id, &[], &HashSet::new());
+        };
+        if stored.deleted_at.is_some() {
+            imports.remove(&stored.id);
+            return self.cancel_notification_rows(app, &stored.id, &[], &HashSet::new());
+        }
+        let (stored, space) = self.quests.get_quest_space(&row.quest_id)?;
+        if stored.status != "active"
+            || (stored.due.is_none() && !self.quests.is_repeating(&stored.id)?)
+        {
+            imports.remove(&stored.id);
+            self.cancel_notification_rows(app, &stored.id, &[], &HashSet::new())?;
+            return self.delete_quest_reminders(&stored.id);
+        }
+        let snooze = crate::schema::notification_snoozes::table
+            .filter(crate::schema::notification_snoozes::reminder_id.eq(&row.id))
+            .select(NotificationSnooze::as_select())
+            .first::<NotificationSnooze>(&mut *self.pool.connection())
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if let Some(snooze) = snooze {
+            if let Some((reminder, target, _)) = self.notification_data(&row.id)? {
+                if !self.is_running() {
+                    return Err("reminder service is stopped".into());
+                }
+                self.cancel_scheduled(app, &reminder);
+                self.reminders
+                    .set_scheduled_notification_id(&row.id, None)?;
+                notification::schedule_snooze(app, reminder, target, snooze.fire_at_utc);
+            }
+            return Ok(());
+        }
+        let reminder = self.reminders.get(&row.id)?;
+        let now = chrono::Utc::now();
+        let mut notification = None;
+        if let Some(quest) = self.quests.missed_reminder_occurrence(&stored, |day| {
+            reminder.moment(day).is_some_and(|at| at <= now)
+        })? {
+            if let Some((quest, space)) = self.notification_target_data(&reminder, &quest)? {
+                if show_missed && !self.has_focus_history(&quest, &reminder)? {
+                    notification = Some((quest, space));
                 }
             }
         }
@@ -871,7 +955,24 @@ impl ReminderService {
             Some(stored)
         };
         if target.is_none() {
-            return self.delete_reminders(app, &reminder.quest_id);
+            let rows = self.reminders.stored_reminders(&reminder.quest_id)?;
+            let ids = rows.iter().map(|row| &row.id).collect::<Vec<_>>();
+            let snoozed = crate::schema::notification_snoozes::table
+                .filter(crate::schema::notification_snoozes::reminder_id.eq_any(ids))
+                .select(crate::schema::notification_snoozes::reminder_id)
+                .first::<String>(&mut *self.pool.connection())
+                .optional()
+                .map_err(|error| error.to_string())?
+                .is_some();
+            if !snoozed {
+                if let Some((quest, space)) = notification {
+                    notifications.push((reminder, quest, space, true));
+                    return Ok(());
+                }
+                imports.remove(&reminder.quest_id);
+                self.cancel_notification_rows(app, &reminder.quest_id, &[], &HashSet::new())?;
+                return self.delete_quest_reminders(&reminder.quest_id);
+            }
         }
         if !self.is_running() {
             return Err("reminder service is stopped".into());
@@ -888,6 +989,10 @@ impl ReminderService {
         });
         self.reminders
             .set_scheduled_notification_id(&reminder.id, notification_id.as_deref())?;
+        drop(imports);
+        if let Some((quest, space)) = notification {
+            notifications.push((reminder, quest, space, false));
+        }
         Ok(())
     }
 
@@ -995,20 +1100,39 @@ impl ReminderService {
     /// Reconcile readable sources independently. An unavailable source proves no absence.
     #[cfg(any(feature = "ui-plane", test))]
     pub(crate) fn reconcile_sources(&self, app: &AppHandle) -> Result<(), String> {
-        use diesel::prelude::*;
+        self.schedule_sources(app, &[])
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn schedule_sources(
+        &self,
+        app: &AppHandle,
+        space_ids: &[String],
+    ) -> Result<(), String> {
         use std::collections::BTreeMap;
+
+        if !self.space_ids.is_empty() {
+            return Err("file comparison requires the complete source".into());
+        }
         let mut selected = BTreeMap::<String, Quest>::new();
+        let mut readable = Vec::new();
         let mut complete = true;
-        for id in self.quests.local_space_ids()? {
+        let ids = if space_ids.is_empty() {
+            self.quests.local_space_ids()?
+        } else {
+            space_ids.to_vec()
+        };
+        for id in &ids {
             if !self.is_running() {
-                return Ok(());
+                return Err("reminder service is stopped".into());
             }
             let rows = self
                 .docs
-                .compare_space_files(&id)
-                .and_then(|()| self.docs.list_quests(&id));
+                .compare_space_files(id)
+                .and_then(|()| self.docs.list_quests(id));
             match rows {
                 Ok(rows) => {
+                    readable.push(id.clone());
                     for quest in rows {
                         let replace = selected.get(&quest.id).is_none_or(|old| {
                             (
@@ -1027,53 +1151,102 @@ impl ReminderService {
                     }
                 }
                 Err(error) => {
+                    if !space_ids.is_empty() {
+                        return Err(error);
+                    }
                     complete = false;
                     log::warn!("[reconciler] space {id} is unavailable; keep its device rows and timers: {error}");
                 }
             }
         }
         if !self.is_running() {
-            return Ok(());
+            return Err("reminder service is stopped".into());
         }
-        let snoozes = crate::schema::notification_snoozes::table
-            .select(NotificationSnooze::as_select())
-            .load::<NotificationSnooze>(&mut *self.pool.connection())
-            .map_err(|error| error.to_string())?;
-        let snoozed = snoozes
-            .iter()
-            .map(|row| row.reminder_id.clone())
-            .collect::<HashSet<_>>();
+        let mut rows = Vec::new();
+        if !space_ids.is_empty() {
+            let mut quests = BTreeMap::new();
+            for id in selected.keys() {
+                if let Some(quest) = self.docs.get_quest(id)? {
+                    quests.insert(id.clone(), quest);
+                }
+                rows.extend(self.reminders.stored_reminders(id)?);
+            }
+            selected = quests;
+        }
+        let mut sources = BTreeMap::new();
+        for quest in selected.values() {
+            let scoped = self.scoped(std::slice::from_ref(&quest.space_id))?;
+            if !space_ids.is_empty() {
+                scoped.import_notification_data(app)?;
+            }
+            sources.insert(quest.id.clone(), scoped);
+        }
+        let mut notifications = Vec::new();
+        let result = self.with_source_write(app, || {
+        if space_ids.is_empty() {
+            selected.clear();
+            sources.clear();
+            for id in &readable {
+                match self.docs.list_quests(id) {
+                    Ok(quests) => {
+                        for quest in quests {
+                            let replace = selected.get(&quest.id).is_none_or(|old| {
+                                (
+                                    quest.moved_to.is_none(),
+                                    quest.deleted_at.is_some(),
+                                    quest.space_id.as_bytes(),
+                                ) < (
+                                    old.moved_to.is_none(),
+                                    old.deleted_at.is_some(),
+                                    old.space_id.as_bytes(),
+                                )
+                            });
+                            if replace {
+                                selected.insert(quest.id.clone(), quest);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        complete = false;
+                        log::warn!("[reconciler] space {id} is unavailable; keep its device rows and timers: {error}");
+                    }
+                }
+            }
+            for quest in selected.values() {
+                sources.insert(
+                    quest.id.clone(),
+                    self.scoped(std::slice::from_ref(&quest.space_id))?,
+                );
+            }
+        }
+        if !space_ids.is_empty() {
+            for (id, quest) in &selected {
+                if self.docs.get_quest(id)?.as_ref() != Some(quest) {
+                    return Err("reminder source changed".into());
+                }
+            }
+        }
         for quest in selected.values().filter(|quest| {
             quest.deleted_at.is_none() && quest.moved_to.is_none() && quest.status == "active"
         }) {
             if !self.is_running() {
-                return Ok(());
+                return Err("reminder service is stopped".into());
             }
-            let scoped = self.scoped(std::slice::from_ref(&quest.space_id))?;
+            let scoped = &sources[&quest.id];
             let result = (|| {
-                if scoped.reminder_target(&quest.id)?.is_none() {
-                    return Ok(());
+                let target = scoped.reminder_target(&quest.id)?;
+                if target.is_some() {
+                    scoped.update_due_reminder(&quest.id)?;
                 }
-                scoped.update_due_reminder(&quest.id)?;
                 for row in scoped.reminders.stored_reminders(&quest.id)? {
-                    if !self.is_running() {
-                        return Ok(());
-                    }
-                    scoped.schedule_reminder(app, &row, snoozed.contains(&row.id))?;
-                    for snooze in snoozes.iter().filter(|snooze| snooze.reminder_id == row.id) {
-                        if let Some((reminder, target, _)) = scoped.notification_data(&row.id)? {
-                            notification::schedule_snooze(
-                                app,
-                                reminder,
-                                target,
-                                snooze.fire_at_utc.clone(),
-                            );
-                        }
-                    }
+                    scoped.schedule_reminder_data(app, &row, &mut notifications, true)?;
                 }
                 Ok::<(), String>(())
             })();
             if let Err(error) = result {
+                if !space_ids.is_empty() {
+                    return Err(error);
+                }
                 log::warn!(
                     "[reconciler] could not schedule quest {}: {error}",
                     quest.id
@@ -1082,21 +1255,33 @@ impl ReminderService {
         }
         // Only complete membership permits cancellation for an absent or inactive identity.
         if complete {
-            for row in self.reminders.all()? {
+            let rows = if space_ids.is_empty() {
+                self.reminders.all()?
+            } else {
+                rows
+            };
+            for row in rows {
                 if !self.is_running() {
-                    return Ok(());
+                    return Err("reminder service is stopped".into());
                 }
-                let active = selected.get(&row.quest_id).is_some_and(|quest| {
-                    quest.deleted_at.is_none()
-                        && quest.moved_to.is_none()
-                        && quest.status == "active"
-                });
-                if !active || self.reminder_target(&row.quest_id)?.is_none() {
-                    self.schedule_reminder(app, &row, snoozed.contains(&row.id))?;
+                if let Some(quest) = selected.get(&row.quest_id) {
+                    if quest.moved_to.is_some() {
+                        continue;
+                    }
+                    let scoped = &sources[&row.quest_id];
+                    let active = quest.deleted_at.is_none() && quest.status == "active";
+                    if !active || scoped.reminder_target(&row.quest_id)?.is_none() {
+                        scoped.schedule_reminder_data(app, &row, &mut notifications, true)?;
+                    }
+                } else {
+                    self.cancel_quest_notifications(app, &row.quest_id)?;
                 }
             }
         }
         Ok(())
+        });
+        let delivered = self.show_missed_reminders(app, notifications);
+        result.and(delivered)
     }
 
     /// Receive domain events from local writes, CLI imports and peers.

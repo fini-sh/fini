@@ -2,7 +2,7 @@
 //! Each session carries Loro updates as opaque bytes. Device-only data stays local.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, Once, Weak};
+use std::sync::{Arc, Mutex, Once, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -156,6 +156,7 @@ struct Sessions {
     pending_frames: HashMap<String, Vec<PeerFrame>>,
     peer_version_vectors: HashMap<(String, String), Vec<u8>>,
     incoming_updates: Vec<(String, String, Vec<u8>)>,
+    pending_updates: HashMap<String, (state::SpaceState, bool)>,
     incoming_vectors: Vec<(String, String, Vec<u8>)>,
     incoming_space_mapping_updates: HashMap<String, IncomingSpaceMappingUpdate>,
 }
@@ -211,11 +212,14 @@ pub struct SpaceSyncService {
     activity_up: std::sync::atomic::AtomicBool,
     sessions: Mutex<Sessions>,
     comparison_lock: Mutex<()>,
+    /// Complete writes use exclusive access; selected writes also hold their space locks.
+    write_lock: RwLock<()>,
     local_writes: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     comparison_requested: std::sync::atomic::AtomicBool,
     edited_at: Mutex<Option<Instant>>,
     cli_rows: Mutex<Option<LocalRows>>,
     cli_before: Mutex<Option<state::SpaceState>>,
+    pending_local: Mutex<Option<state::SpaceState>>,
 }
 
 /// Releases the session claim when the exchange ends, including task cancellation.
@@ -273,11 +277,13 @@ impl SpaceSyncService {
             activity_up: std::sync::atomic::AtomicBool::new(false),
             sessions: Mutex::new(Sessions::default()),
             comparison_lock: Mutex::new(()),
+            write_lock: RwLock::new(()),
             local_writes: Mutex::new(BTreeMap::new()),
             comparison_requested: std::sync::atomic::AtomicBool::new(true),
             edited_at: Mutex::new(None),
             cli_rows: Mutex::new(Some(cli_rows)),
             cli_before: Mutex::new(None),
+            pending_local: Mutex::new(None),
         }))
     }
 
@@ -318,23 +324,14 @@ impl SpaceSyncService {
 
     pub fn shutdown(&self) {
         self.stop_admission();
-        // Commands that passed admission keep their write locks until publication ends.
-        let owners: Vec<_> = self
-            .local_writes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
-        for owner in owners {
-            let _write = owner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
         {
             let _comparison = self
                 .comparison_lock
                 .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _write = self
+                .write_lock
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         #[cfg(feature = "ui-plane")]
@@ -371,6 +368,7 @@ impl SpaceSyncService {
             .comparison_lock
             .lock()
             .map_err(|error| error.to_string())?;
+        let _write = self.write_lock.write().map_err(|error| error.to_string())?;
         self.check_running()?;
         let space = spaces.create(input)?;
         self.bus.publish(Event::SpaceDataChanged);
@@ -388,23 +386,8 @@ impl SpaceSyncService {
         if ids.is_empty() {
             return self.update_local(false, write);
         }
-        let mut keys = ids.to_vec();
-        keys.sort();
-        keys.dedup();
-        let owners = {
-            let mut owners = self
-                .local_writes
-                .lock()
-                .map_err(|error| error.to_string())?;
-            keys.iter()
-                .map(|id| {
-                    owners
-                        .entry(id.clone())
-                        .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
-                        .clone()
-                })
-                .collect::<Vec<_>>()
-        };
+        let _admission = self.write_lock.read().map_err(|error| error.to_string())?;
+        let owners = self.local_write_owners(ids)?;
         let _writes = owners
             .iter()
             .map(|owner| owner.lock().map_err(|error| error.to_string()))
@@ -424,29 +407,32 @@ impl SpaceSyncService {
         if order_before != Self::local_rows(&self.spaces)?.0 {
             self.bus.publish(Event::SpaceDataChanged);
         }
-        // A scoped change does not prove device-wide deletion.
-        let notification_order = Some(self.bus.create_notification_order());
-        let changed: BTreeSet<_> = before
-            .quests
-            .keys()
-            .chain(after.quests.keys())
-            .filter(|id| before.quests.get(*id) != after.quests.get(*id))
-            .cloned()
-            .collect();
-        for quest_id in changed {
-            self.bus.publish(Event::QuestSourceUpdated {
-                quest_id,
-                space_ids: ids.to_vec(),
-                notification_order,
-            });
-        }
-        // Keep the complete comparison baseline intact. A selected copy must
-        // not overwrite a globally selected duplicate from another source.
+        before.publish_selected(&after, &self.bus, ids);
+        // Keep the complete comparison baseline intact.
         if before.vectors != after.vectors {
             self.bus.publish(Event::SyncQueueChanged);
             self.wake();
         }
         result
+    }
+
+    fn local_write_owners(&self, ids: &[String]) -> Result<Vec<Arc<Mutex<()>>>, String> {
+        let mut keys = ids.to_vec();
+        keys.sort();
+        keys.dedup();
+        let mut owners = self
+            .local_writes
+            .lock()
+            .map_err(|error| error.to_string())?;
+        Ok(keys
+            .iter()
+            .map(|id| {
+                owners
+                    .entry(id.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(())))
+                    .clone()
+            })
+            .collect())
     }
 
     fn arc(&self) -> Arc<Self> {
@@ -547,6 +533,10 @@ impl SpaceSyncService {
             // runs off the async workers.
             if let Err(err) = tokio::task::block_in_place(|| self.compare()) {
                 log::warn!("[space_sync][keeper] tick failed: {err}");
+            }
+            if let Err(err) = tokio::task::block_in_place(|| self.update_local(false, || Ok(()))) {
+                log::warn!("[space-sync] complete reference update failed: {err}");
+                self.wake_after(COMPARE_INTERVAL);
             }
         }
     }
@@ -1243,83 +1233,68 @@ impl SpaceSyncService {
         if self.activity_ready() {
             start_sync_service_once();
         }
-        let (vectors, updates) = {
+        let (vectors, updates, mut pending_updates) = {
             let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
             (
                 std::mem::take(&mut sessions.incoming_vectors),
                 std::mem::take(&mut sessions.incoming_updates),
+                std::mem::take(&mut sessions.pending_updates),
             )
         };
+        let pending_spaces: BTreeSet<_> =
+            updates.iter().map(|(_, space, _)| space.clone()).collect();
+        let mut blocked = BTreeSet::new();
+        let mut failed_vectors = Vec::new();
+        let mut failed_updates = Vec::new();
+        let mut first_error = None;
         for (peer, space, bytes) in vectors {
-            self.check_running()?;
-            if !self.mappings.is_active(&peer, &space)? {
+            if blocked.contains(&space) {
+                failed_vectors.push((peer, space, bytes));
                 continue;
             }
-            let equal = self.docs.compare_version_vector(&space, &bytes)?;
-            self.sessions
-                .lock()
-                .map_err(|e| e.to_string())?
-                .peer_version_vectors
-                .insert((peer.clone(), space.clone()), bytes.clone());
-            self.bus.publish(Event::SyncQueueChanged);
-            if equal {
-                self.mappings.record_synced(&peer, &space, &utc_now())?;
-            } else {
-                let updates = self.docs.export_updates(&space, &bytes)?;
-                if !updates.is_empty() {
-                    let update_id = uuid::Uuid::new_v4().to_string();
-                    // Encoding expands the bytes. Half the frame budget leaves
-                    // room for base64 and the JSON envelope on both channels.
-                    let chunk_len = crate::services::channel_service::iroh_link::MAX_FRAME_LEN / 2;
-                    for (index, chunk) in updates.chunks(chunk_len).enumerate() {
-                        self.queue_for_peer(
-                            &peer,
-                            PeerFrame::SpaceUpdates {
-                                space_id: space.clone(),
-                                updates: STANDARD.encode(chunk),
-                                update_id: update_id.clone(),
-                                offset: index * chunk_len,
-                                total_len: updates.len(),
-                            },
-                        );
-                    }
-                }
-                self.send_vector(&peer, &space)?;
+            let result =
+                self.compare_peer_vector(&peer, &space, &bytes, !pending_spaces.contains(&space));
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+                blocked.insert(space.clone());
+                failed_vectors.push((peer, space, bytes));
             }
         }
         for (peer, space, bytes) in updates {
-            self.check_running()?;
-            if !self.mappings.is_active(&peer, &space)? {
+            if blocked.contains(&space) {
+                failed_updates.push((peer, space, bytes));
                 continue;
             }
-            let before = state::SpaceState::get(self.docs.as_ref(), &self.reminders)?;
-            let first = self
-                .mappings
-                .rows(&peer)?
-                .iter()
-                .any(|(id, synced, _, _)| id == &space && synced.is_none());
-            if let Err(error) = self.docs.import_updates(&space, &bytes) {
-                log::warn!("[space-sync] import failed for {space}: {error}");
-                continue;
-            }
-            self.mappings.record_synced(&peer, &space, &utc_now())?;
-            let references_moved = self.quests.move_stored_quest_references()?;
-            let after = state::SpaceState::get(self.docs.as_ref(), &self.reminders)?;
-            self.publish_changes(&before, &after, false);
-            if first || references_moved {
-                self.bus.publish(Event::SpaceDataChanged);
-            } else if before.spaces.get(&space).map(|s| (&s.name, &s.created_at))
-                != after.spaces.get(&space).map(|s| (&s.name, &s.created_at))
+            let (mut before, mut published) = pending_updates
+                .remove(&space)
+                .map(|(before, published)| (Some(before), published))
+                .unwrap_or((None, false));
+            if let Err(error) =
+                self.import_peer_updates(&peer, &space, &bytes, &mut before, &mut published)
             {
-                self.bus.publish(Event::SpaceUpdated {
-                    space_id: space.clone(),
-                });
+                first_error.get_or_insert(error);
+                blocked.insert(space.clone());
+                if let Some(before) = before {
+                    pending_updates.insert(space.clone(), (before, published));
+                }
+                failed_updates.push((peer, space, bytes));
             }
-            self.bus.publish(Event::SyncQueueChanged);
-            if before.vectors != after.vectors {
-                self.wake();
-            }
-            self.send_vector(&peer, &space)?;
+        }
+        if !failed_vectors.is_empty() || !failed_updates.is_empty() {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            failed_vectors.append(&mut sessions.incoming_vectors);
+            failed_updates.append(&mut sessions.incoming_updates);
+            sessions.incoming_vectors = failed_vectors;
+            sessions.incoming_updates = failed_updates;
+            sessions.pending_updates = pending_updates;
+            drop(sessions);
+            self.wake_after(COMPARE_INTERVAL);
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         let mut comparisons = Vec::new();
         let settled = self
@@ -1360,6 +1335,108 @@ impl SpaceSyncService {
         })
     }
 
+    fn compare_peer_vector(
+        &self,
+        peer: &str,
+        space: &str,
+        bytes: &[u8],
+        record_synced: bool,
+    ) -> Result<(), String> {
+        let _admission = self.write_lock.read().map_err(|error| error.to_string())?;
+        let owners = self.local_write_owners(&[space.to_string()])?;
+        let _write = owners[0].lock().map_err(|error| error.to_string())?;
+        self.check_running()?;
+        if !self.mappings.is_active(peer, space)? {
+            return Ok(());
+        }
+        let equal = self.docs.compare_version_vector(space, bytes)?;
+        if equal {
+            if record_synced {
+                self.mappings.record_synced(peer, space, &utc_now())?;
+            }
+        } else {
+            let updates = self.docs.export_updates(space, bytes)?;
+            if !updates.is_empty() {
+                let update_id = uuid::Uuid::new_v4().to_string();
+                let chunk_len = crate::services::channel_service::iroh_link::MAX_FRAME_LEN / 2;
+                for (index, chunk) in updates.chunks(chunk_len).enumerate() {
+                    self.queue_for_peer(
+                        peer,
+                        PeerFrame::SpaceUpdates {
+                            space_id: space.to_string(),
+                            updates: STANDARD.encode(chunk),
+                            update_id: update_id.clone(),
+                            offset: index * chunk_len,
+                            total_len: updates.len(),
+                        },
+                    );
+                }
+            }
+            self.send_vector(peer, space)?;
+        }
+        self.sessions
+            .lock()
+            .map_err(|error| error.to_string())?
+            .peer_version_vectors
+            .insert((peer.to_string(), space.to_string()), bytes.to_vec());
+        self.bus.publish(Event::SyncQueueChanged);
+        Ok(())
+    }
+
+    fn import_peer_updates(
+        &self,
+        peer: &str,
+        space: &str,
+        bytes: &[u8],
+        pending: &mut Option<state::SpaceState>,
+        published: &mut bool,
+    ) -> Result<(), String> {
+        let _admission = self.write_lock.read().map_err(|error| error.to_string())?;
+        let ids = [space.to_string()];
+        let owners = self.local_write_owners(&ids)?;
+        let _write = owners[0].lock().map_err(|error| error.to_string())?;
+        self.check_running()?;
+        if !self.mappings.is_active(peer, space)? {
+            return Ok(());
+        }
+        if pending.is_none() {
+            *pending = Some(state::SpaceState::get_selected(
+                self.docs.as_ref(),
+                &self.reminders,
+                &ids,
+            )?);
+        }
+        let before = pending.as_ref().ok_or("peer comparison state is missing")?;
+        if !*published {
+            let first = self
+                .mappings
+                .rows(peer)?
+                .iter()
+                .any(|(id, synced, _, _)| id == space && synced.is_none());
+            self.docs.import_updates(space, bytes)?;
+            let references_moved = self.quests.scoped(&ids)?.move_stored_quest_references()?;
+            let after = state::SpaceState::get_selected(self.docs.as_ref(), &self.reminders, &ids)?;
+            before.publish_selected(&after, &self.bus, &ids);
+            if first || references_moved {
+                self.bus.publish(Event::SpaceDataChanged);
+            } else if before.spaces.get(space).map(|s| (&s.name, &s.created_at))
+                != after.spaces.get(space).map(|s| (&s.name, &s.created_at))
+            {
+                self.bus.publish(Event::SpaceUpdated {
+                    space_id: space.to_string(),
+                });
+            }
+            *published = true;
+            if before.vectors != after.vectors {
+                self.wake();
+            }
+        }
+        self.mappings.record_synced(peer, space, &utc_now())?;
+        self.bus.publish(Event::SyncQueueChanged);
+        self.send_vector(peer, space)?;
+        Ok(())
+    }
+
     fn send_vector(&self, peer: &str, space: &str) -> Result<(), String> {
         self.queue_for_peer(
             peer,
@@ -1376,6 +1453,7 @@ impl SpaceSyncService {
     /// A failed pass retains its previous values for the next call.
     pub fn compare_cli_updates(&self) -> Result<Vec<String>, String> {
         let _comparison = self.comparison_lock.lock().map_err(|e| e.to_string())?;
+        let _write = self.write_lock.write().map_err(|error| error.to_string())?;
         self.check_running()?;
         let mut previous_rows = self.cli_rows.lock().map_err(|e| e.to_string())?;
         let mut pending = self.cli_before.lock().map_err(|e| e.to_string())?;
@@ -1560,6 +1638,20 @@ impl SpaceSyncService {
         self.update_local_notifications(false, true, write)
     }
 
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn with_source_write<T>(
+        &self,
+        write: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _comparison = self
+            .comparison_lock
+            .lock()
+            .map_err(|error| error.to_string())?;
+        let _write = self.write_lock.write().map_err(|error| error.to_string())?;
+        self.check_running()?;
+        write()
+    }
+
     fn update_local_notifications<T>(
         &self,
         space_deleted: bool,
@@ -1570,18 +1662,36 @@ impl SpaceSyncService {
             .comparison_lock
             .lock()
             .map_err(|error| error.to_string())?;
+        let _write = self.write_lock.write().map_err(|error| error.to_string())?;
         self.check_running()?;
         let order_before: BTreeMap<_, _> = Self::local_rows(&self.spaces)?.0.into_iter().collect();
         let before = state::SpaceState::get(self.docs.as_ref(), &self.reminders)?;
+        let mut pending = self
+            .pending_local
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if let Some(previous) = pending.as_ref() {
+            previous.publish_reminder_moves(&before, &self.bus, &BTreeSet::new());
+            *pending = None;
+        }
+        *pending = Some(before.clone());
         let result = write();
+        if imported && result.is_ok() {
+            *pending = None;
+        }
         let references_moved = self.quests.move_stored_quest_references()?;
         let after = state::SpaceState::get(self.docs.as_ref(), &self.reminders)?;
-        self.publish_notification_changes(
+        let changed = self.publish_notification_changes(
             &before,
             &after,
             space_deleted,
             imported && result.is_ok(),
         );
+        if let Some(previous) = pending.as_ref() {
+            previous.publish_reminder_moves(&after, &self.bus, &changed);
+            *pending = None;
+        }
+        drop(pending);
         for (id, value) in &after.spaces {
             if before
                 .spaces
@@ -1655,6 +1765,12 @@ impl SpaceSyncService {
     }
 
     pub fn update_mappings(&self, peer: &str, ids: Vec<String>) -> Result<Vec<String>, String> {
+        let _comparison = self
+            .comparison_lock
+            .lock()
+            .map_err(|error| error.to_string())?;
+        let _write = self.write_lock.write().map_err(|error| error.to_string())?;
+        self.check_running()?;
         let before: BTreeSet<_> = self.mappings.active(peer)?.into_iter().collect();
         let desired = mapping::normalized_space_ids(ids);
         let requested: Vec<_> = desired
@@ -1696,6 +1812,12 @@ impl SpaceSyncService {
         ids: Vec<String>,
         custom: Vec<CustomSpaceDescriptor>,
     ) -> Result<SpaceMappingApplyResult, String> {
+        let _comparison = self
+            .comparison_lock
+            .lock()
+            .map_err(|error| error.to_string())?;
+        let _write = self.write_lock.write().map_err(|error| error.to_string())?;
+        self.check_running()?;
         let (resolved, unresolved_custom_spaces) =
             mapping::partition_remote_mapped_spaces(&self.spaces, ids, custom)?;
         let mut desired = self.mappings.active(peer)?;
@@ -1723,6 +1845,7 @@ impl SpaceSyncService {
             .comparison_lock
             .lock()
             .map_err(|error| error.to_string())?;
+        let _write = self.write_lock.write().map_err(|error| error.to_string())?;
         self.check_running()?;
         let order_before: BTreeMap<_, _> = Self::local_rows(&self.spaces)?.0.into_iter().collect();
         if mapping::is_builtin_space_id(&remote_space_id) {

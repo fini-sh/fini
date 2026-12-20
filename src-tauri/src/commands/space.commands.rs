@@ -6,6 +6,7 @@ use crate::commands::ReadyState as State;
 
 use crate::models::{CreateSpaceInput, Space, UpdateSpaceInput};
 use crate::repositories::{SpaceRepository, SpaceStatus};
+use crate::services::reminder::ReminderService;
 use crate::services::space_sync_service::SpaceSyncService;
 
 #[tauri::command(async)]
@@ -20,13 +21,23 @@ pub async fn space_status(
 
 #[tauri::command(async)]
 pub async fn space_start(
+    app: tauri::AppHandle,
     spaces: State<'_, Arc<SpaceRepository>>,
+    reminders: State<'_, Arc<ReminderService>>,
+    space_sync: State<'_, Arc<SpaceSyncService>>,
     space_id: String,
 ) -> Result<(), String> {
     let spaces = spaces.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || spaces.start(&space_id))
-        .await
-        .map_err(|error| error.to_string())?
+    let reminders = reminders.inner().clone();
+    let space_sync = space_sync.inner().clone();
+    let operation = reminders.start_operation()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = operation;
+        space_sync.with_source_write(|| spaces.start(&space_id))?;
+        reminders.schedule_sources(&app, std::slice::from_ref(&space_id))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(any(feature = "ui-plane", test))]
