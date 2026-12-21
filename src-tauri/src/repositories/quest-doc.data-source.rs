@@ -15,5 +15,6 @@ pub trait QuestDocDataSource: Send + Sync {
     fn version_vector(&self, id: &str) -> Result<BTreeMap<u64, i32>, String>;
     fn export_snapshot(&self, id: &str) -> Result<Vec<u8>, String>;
     fn import_updates(&self, id: &str, bytes: &[u8]) -> Result<(), String>;
+    fn sync_updates(&self, id: &str) -> Result<(), String>;
     fn list_history(&self, id: &str, space: &str, field: &str) -> Result<Vec<Quest>, String>;
 }

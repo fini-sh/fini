@@ -12,6 +12,7 @@ use loro::{
 };
 
 use super::db_data_source::QuestMove;
+use super::space_doc_data_source::{QuestDevice, SpacePeer};
 use super::{DbDataSource, DbSession, LocalWrite, SpaceDocDataSource, SpaceLoadState, SpaceStatus};
 use crate::models::quest::{energy_name, parse_energy_name, parse_priority_name, priority_name};
 use crate::models::{ChannelKind, Quest, QuestOccurrence, Space};
@@ -197,9 +198,105 @@ impl LoroSpaceDocDataSource {
     }
 
     // The local value is the quest number before the first share. After the
-    // first share the value is the device ID and public key. Imports do not set it.
+    // first share the value is the device ID and public key. A snapshot alone does not set it.
     fn quest_device_key(id: &str) -> String {
         format!("quest.device.{id}")
+    }
+
+    fn quest_device_number_key(id: &str) -> String {
+        format!("quest.device-number.{id}")
+    }
+
+    fn quest_device_number(space: &str, number: &str) -> Result<String, String> {
+        serde_json::to_string(&(space, number)).map_err(|error| error.to_string())
+    }
+
+    fn check_quest_device_number(
+        db: &mut dyn DbSession,
+        id: &str,
+        space: &str,
+        number: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(current) = db.find_setting(&Self::quest_device_number_key(id))? else {
+            return Ok(());
+        };
+        if number
+            .map(|number| Self::quest_device_number(space, number))
+            .transpose()?
+            != Some(current)
+        {
+            return Err("The quest number or space does not agree with the first share.".into());
+        }
+        Ok(())
+    }
+
+    fn quest_device_accepted_key(id: &str, peer: &str) -> Result<String, String> {
+        let ids = serde_json::to_string(&(id, peer)).map_err(|error| error.to_string())?;
+        Ok(format!("quest.device-accepted.{ids}"))
+    }
+
+    fn quest_device_accepted_value(
+        device: &QuestDevice,
+        peer: &SpacePeer<'_>,
+    ) -> Result<String, String> {
+        serde_json::to_string(&(&device.space_id, &device.quest_number, peer.key))
+            .map_err(|error| error.to_string())
+    }
+
+    fn space_peer_is_active(
+        db: &mut dyn DbSession,
+        space: &str,
+        peer: &SpacePeer<'_>,
+    ) -> Result<bool, String> {
+        if peer.key.is_empty()
+            || peer.local_key.is_empty()
+            || peer.key == peer.local_key
+            || !Self::is_id(peer.device_id)
+        {
+            return Ok(false);
+        }
+        let devices = db.list_devices()?;
+        let mut devices = devices
+            .iter()
+            .filter(|row| row.endpoint_id.as_deref() == Some(peer.key));
+        let paired = devices
+            .next()
+            .is_some_and(|row| row.peer_device_id == peer.device_id)
+            && devices.next().is_none();
+        Ok(paired
+            && db.list_channels()?.iter().any(|row| {
+                row.device_id == peer.device_id
+                    && row.channel_kind == peer.kind.code()
+                    && row.enabled
+            })
+            && db.list_mappings()?.iter().any(|row| {
+                row.peer_device_id == peer.device_id
+                    && row.space_id == space
+                    && row.end_of_sync_at.is_none()
+            }))
+    }
+
+    fn quest_device_number_agrees(
+        &self,
+        device: &QuestDevice,
+        db: &mut dyn DbSession,
+    ) -> Result<bool, String> {
+        let space = &device.space_id;
+        let id = &device.quest_id;
+        if !Self::is_id(id)
+            || !Self::is_quest_number(&device.quest_number)
+            || Self::read_quest_numbers(&self.read_move_doc(space)?)?.get(id)
+                != Some(&device.quest_number)
+        {
+            return Ok(false);
+        }
+        for row in db.list_spaces()?.into_iter().filter(|row| &row.id != space) {
+            if Self::read_quest_numbers(&self.read_move_doc(&row.id)?)?.contains_key(id) {
+                return Ok(false);
+            }
+        }
+        self.quests.get(id, space)?;
+        Ok(true)
     }
 
     fn write_quest_data(&self, space: &str, quest: &Quest, local: bool) -> Result<(), String> {
@@ -224,6 +321,14 @@ impl LoroSpaceDocDataSource {
             let number = uuid::Uuid::new_v4().to_string();
             self.source(space)?.update_doc(space, |doc| {
                 let numbers = Self::read_quest_numbers(doc)?;
+                if let Some(db) = db.as_deref_mut() {
+                    Self::check_quest_device_number(
+                        db,
+                        &quest.id,
+                        space,
+                        numbers.get(&quest.id).map(String::as_str),
+                    )?;
+                }
                 if local {
                     if doc.get_map("quests").get(&quest.id).is_some() {
                         return Err("Fini already has this quest.".into());
@@ -259,7 +364,12 @@ impl LoroSpaceDocDataSource {
             return Err("The quest move has invalid data.".into());
         }
         let key = Self::quest_device_key(id);
-        if !row.confirmed || db.find_setting(&key)?.as_deref() != Some(row.source_number.as_str()) {
+        if !row.confirmed
+            || db
+                .find_setting(&Self::quest_device_number_key(id))?
+                .is_some()
+            || db.find_setting(&key)?.as_deref() != Some(row.source_number.as_str())
+        {
             return Err("The quest move does not have local permission.".into());
         }
         self.quests.get(id, source)?;
@@ -1230,9 +1340,12 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
                 row
             };
             let local = db
-                .find_setting(&Self::quest_device_key(quest_id))?
-                .as_deref()
-                == Some(row.source_number.as_str());
+                .find_setting(&Self::quest_device_number_key(quest_id))?
+                .is_none()
+                && db
+                    .find_setting(&Self::quest_device_key(quest_id))?
+                    .as_deref()
+                    == Some(row.source_number.as_str());
             let active = db.list_mappings()?.iter().any(|mapping| {
                 mapping.end_of_sync_at.is_none()
                     && (mapping.space_id == source || mapping.space_id == destination)
@@ -1277,6 +1390,48 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
             Ok(true)
         })? {}
         Ok(())
+    }
+
+    fn list_quest_moves(&self, space: &str, local_key: &str) -> Result<Vec<QuestMove>, String> {
+        let db = self
+            .local_data()?
+            .ok_or("The quest move requires a database.")?;
+        db.read(|db| {
+            let Some(device_id) = db.find_setting("device.id")? else {
+                return Ok(Vec::new());
+            };
+            let owner = format!("{device_id}/{local_key}");
+            let mut moves = Vec::new();
+            for row in db
+                .list_quest_moves()?
+                .into_iter()
+                .filter(|row| !row.confirmed && row.destination_space_id == space)
+            {
+                if db
+                    .find_setting(&Self::quest_device_key(&row.quest_id))?
+                    .as_deref()
+                    != Some(owner.as_str())
+                    || db.find_setting(&Self::quest_device_number_key(&row.quest_id))?
+                        != Some(Self::quest_device_number(
+                            &row.source_space_id,
+                            &row.source_number,
+                        )?)
+                    || !Self::is_quest_number(&row.destination_number)
+                    || Self::read_quest_numbers(&self.read_move_doc(&row.source_space_id)?)?
+                        .get(&row.quest_id)
+                        != Some(&row.source_number)
+                    || self
+                        .quests
+                        .get(&row.quest_id, &row.source_space_id)?
+                        .deleted_at
+                        .is_some()
+                {
+                    continue;
+                }
+                moves.push(row);
+            }
+            Ok(moves)
+        })
     }
 
     fn write_occurrence(&self, space_id: &str, day: &QuestOccurrence) -> Result<(), String> {
@@ -1332,42 +1487,146 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
         kind: ChannelKind,
         local_key: &str,
     ) -> Result<bool, String> {
-        if key.is_empty() || local_key.is_empty() || key == local_key {
-            return Ok(false);
-        }
+        let peer = SpacePeer {
+            device_id: peer,
+            key,
+            kind,
+            local_key,
+        };
         self.write_space_data(space, None, false, |db| {
             let db = db.ok_or("The space needs a database.")?;
-            let devices = db.list_devices()?;
-            let mut devices = devices
-                .iter()
-                .filter(|row| row.endpoint_id.as_deref() == Some(key));
-            let paired = devices.next().is_some_and(|row| row.peer_device_id == peer)
-                && devices.next().is_none();
-            let enabled = db
-                .list_channels()?
-                .iter()
-                .any(|row| row.device_id == peer && row.channel_kind == kind.code() && row.enabled);
-            let mapped = db.list_mappings()?.iter().any(|row| {
-                row.peer_device_id == peer && row.space_id == space && row.end_of_sync_at.is_none()
-            });
-            if !paired
-                || !enabled
-                || !mapped
+            if !Self::space_peer_is_active(db, space, &peer)?
                 || self.source(space)?.version_vector(space)? != vector
             {
                 return Ok(false);
             }
             for (id, number) in Self::read_quest_numbers(&self.read_move_doc(space)?)? {
+                Self::check_quest_device_number(db, &id, space, Some(&number))?;
                 let key = Self::quest_device_key(&id);
-                if db.find_setting(&key)?.as_deref() == Some(number.as_str()) {
+                let number_key = Self::quest_device_number_key(&id);
+                if db.find_setting(&key)?.as_deref() == Some(number.as_str())
+                    && db.find_setting(&number_key)?.is_none()
+                {
                     let device = db
                         .find_setting("device.id")?
                         .filter(|id| Self::is_id(id))
                         .ok_or("Fini cannot read the local device ID.")?;
                     db.write(LocalWrite::Setting(key, format!("{device}/{local_key}")))?;
+                    db.write(LocalWrite::Setting(
+                        number_key,
+                        Self::quest_device_number(space, &number)?,
+                    ))?;
                 }
             }
             Ok(true)
+        })
+    }
+
+    fn list_quest_devices(
+        &self,
+        space: &str,
+        peer: &SpacePeer<'_>,
+    ) -> Result<Vec<QuestDevice>, String> {
+        self.write_space_data(space, None, false, |db| {
+            let db = db.ok_or("The space needs a database.")?;
+            let Some(device_id) = db.find_setting("device.id")?.filter(|id| Self::is_id(id)) else {
+                return Ok(Vec::new());
+            };
+            if !Self::space_peer_is_active(db, space, peer)? {
+                return Ok(Vec::new());
+            }
+            let owner = format!("{device_id}/{}", peer.local_key);
+            let mut devices = Vec::new();
+            for (id, number) in Self::read_quest_numbers(&self.read_move_doc(space)?)? {
+                if db.find_setting(&Self::quest_device_key(&id))?.as_deref() != Some(owner.as_str())
+                    || db.find_setting(&Self::quest_device_number_key(&id))?
+                        != Some(Self::quest_device_number(space, &number)?)
+                {
+                    continue;
+                }
+                let device = QuestDevice {
+                    space_id: space.into(),
+                    quest_id: id,
+                    quest_number: number,
+                    device_id: device_id.clone(),
+                };
+                let key = Self::quest_device_accepted_key(&device.quest_id, peer.device_id)?;
+                if db.find_setting(&key)? != Some(Self::quest_device_accepted_value(&device, peer)?)
+                {
+                    devices.push(device);
+                }
+            }
+            Ok(devices)
+        })
+    }
+
+    fn accept_quest_device(
+        &self,
+        device: &QuestDevice,
+        peer: &SpacePeer<'_>,
+    ) -> Result<bool, String> {
+        let space = &device.space_id;
+        if device.device_id != peer.device_id || !Self::is_id(space) {
+            return Ok(false);
+        }
+        self.write_space_data(space, Some(&device.quest_id), false, |db| {
+            let db = db.ok_or("The space needs a database.")?;
+            if !Self::space_peer_is_active(db, space, peer)?
+                || !self.quest_device_number_agrees(device, db)?
+            {
+                return Ok(false);
+            }
+            let key = Self::quest_device_key(&device.quest_id);
+            let number_key = Self::quest_device_number_key(&device.quest_id);
+            let owner = format!("{}/{}", peer.device_id, peer.key);
+            let number = Self::quest_device_number(space, &device.quest_number)?;
+            match (db.find_setting(&key)?, db.find_setting(&number_key)?) {
+                (None, None) => {
+                    // Fini can read a file after a failed directory sync.
+                    self.quests.sync_updates(&device.quest_id)?;
+                    let path = self.space_path(space)?;
+                    Self::sync_directory(&path.join("updates"))?;
+                    Self::sync_directory(&path)?;
+                    db.write(LocalWrite::Setting(key, owner))?;
+                    db.write(LocalWrite::Setting(number_key, number))?;
+                    Ok(true)
+                }
+                (Some(current_owner), Some(current_number)) => {
+                    Ok(current_owner == owner && current_number == number)
+                }
+                _ => Ok(false),
+            }
+        })
+    }
+
+    fn set_quest_device_accepted(
+        &self,
+        device: &QuestDevice,
+        peer: &SpacePeer<'_>,
+    ) -> Result<(), String> {
+        let space = &device.space_id;
+        if !Self::is_id(space) || !Self::is_id(&device.device_id) {
+            return Ok(());
+        }
+        self.write_space_data(space, Some(&device.quest_id), false, |db| {
+            let db = db.ok_or("The space needs a database.")?;
+            if db.find_setting("device.id")?.as_deref() != Some(device.device_id.as_str())
+                || !Self::space_peer_is_active(db, space, peer)?
+                || !self.quest_device_number_agrees(device, db)?
+                || db.find_setting(&Self::quest_device_key(&device.quest_id))?
+                    != Some(format!("{}/{}", device.device_id, peer.local_key))
+                || db.find_setting(&Self::quest_device_number_key(&device.quest_id))?
+                    != Some(Self::quest_device_number(space, &device.quest_number)?)
+            {
+                return Ok(());
+            }
+            // This setting stops a repeated send. It does not give move permission.
+            let key = Self::quest_device_accepted_key(&device.quest_id, peer.device_id)?;
+            let value = Self::quest_device_accepted_value(device, peer)?;
+            if db.find_setting(&key)?.as_ref() != Some(&value) {
+                db.write(LocalWrite::Setting(key, value))?;
+            }
+            Ok(())
         })
     }
 
@@ -1425,13 +1684,14 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
             let space = Self::read_cache(&doc, space_id)?;
             let numbers = Self::read_quest_numbers(&doc)?;
             if let Some(db) = db {
-                for id in incoming.keys() {
+                for (id, number) in &incoming {
                     if db
                         .find_setting(&Self::quest_device_key(id))?
                         .is_some_and(|value| Self::is_quest_number(&value))
                     {
                         return Err("The peer cannot change this local quest.".into());
                     }
+                    Self::check_quest_device_number(db, id, space_id, Some(number))?;
                 }
                 for (id, number) in Self::read_quest_numbers(&entry.0)? {
                     if numbers.get(&id) != Some(&number)

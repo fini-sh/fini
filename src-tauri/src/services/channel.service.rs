@@ -529,7 +529,8 @@ pub mod iroh_link {
     /// quest's `order_rank` is a rank key (text), not a decimal. Version 7:
     /// space version vectors and Loro updates replace entity events. Version 8:
     /// updates travel in chunks; sync permission stays local to each device.
-    pub const SYNC_ALPN: &[u8] = b"fini/sync/9";
+    /// Version 10 sends and accepts the first-sharing device separately from quest data.
+    pub const SYNC_ALPN: &[u8] = b"fini/sync/10";
 
     /// An empty frame: the dialer's first write, so that the acceptor sees the
     /// stream before the first real frame. Not a message; `recv` skips it.
@@ -843,6 +844,13 @@ pub struct PairCompletePayload {
     pub from_endpoint_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct QuestMoveCheck {
+    pub space_id: String,
+    pub approval_number: String,
+    pub check_number: String,
+}
+
 /// A message of the Fini peer protocol: the frames before a session
 /// (pairing, adding a channel, identifying a device; `PEER_ALPN`) and the
 /// frames of a sync session (`SYNC_ALPN`).
@@ -873,6 +881,23 @@ pub enum PeerFrame {
         update_id: String,
         offset: usize,
         total_len: usize,
+    },
+    #[serde(rename = "quest_device")]
+    QuestDevice {
+        device: crate::repositories::space_doc_data_source::QuestDevice,
+        accepted: bool,
+    },
+    #[serde(rename = "space_approval")]
+    SpaceApproval {
+        space_id: String,
+        approval_number: String,
+    },
+    #[serde(rename = "quest_move_check")]
+    QuestMoveCheck(QuestMoveCheck),
+    #[serde(rename = "quest_move_decision")]
+    QuestMoveDecision {
+        check: QuestMoveCheck,
+        approved: bool,
     },
     #[serde(rename = "space_mapping_update")]
     SpaceMappingUpdate {

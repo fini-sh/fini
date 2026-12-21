@@ -1,3 +1,4 @@
+use super::db_data_source::QuestMove;
 use crate::models::{ChannelKind, Quest, QuestOccurrence, Space};
 
 /// The stored space data. Reads include deleted keys; repositories select
@@ -17,6 +18,21 @@ pub struct SpaceStatus {
     pub name: Option<String>,
     pub state: SpaceLoadState,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct QuestDevice {
+    pub space_id: String,
+    pub quest_id: String,
+    pub quest_number: String,
+    pub device_id: String,
+}
+
+pub struct SpacePeer<'a> {
+    pub device_id: &'a str,
+    pub key: &'a str,
+    pub kind: ChannelKind,
+    pub local_key: &'a str,
 }
 
 pub trait SpaceDocDataSource: Send + Sync {
@@ -66,6 +82,7 @@ pub trait SpaceDocDataSource: Send + Sync {
         destination: &str,
     ) -> Result<bool, String>;
     fn complete_quest_moves(&self) -> Result<(), String>;
+    fn list_quest_moves(&self, space: &str, local_key: &str) -> Result<Vec<QuestMove>, String>;
     fn write_occurrence(&self, space_id: &str, occurrence: &QuestOccurrence) -> Result<(), String>;
     fn delete_occurrence(
         &self,
@@ -85,6 +102,21 @@ pub trait SpaceDocDataSource: Send + Sync {
         kind: ChannelKind,
         local_key: &str,
     ) -> Result<bool, String>;
+    fn list_quest_devices(
+        &self,
+        space: &str,
+        peer: &SpacePeer<'_>,
+    ) -> Result<Vec<QuestDevice>, String>;
+    fn accept_quest_device(
+        &self,
+        device: &QuestDevice,
+        peer: &SpacePeer<'_>,
+    ) -> Result<bool, String>;
+    fn set_quest_device_accepted(
+        &self,
+        device: &QuestDevice,
+        peer: &SpacePeer<'_>,
+    ) -> Result<(), String>;
     fn compare_version_vector(&self, space_id: &str, peer: &[u8]) -> Result<bool, String>;
     fn export_updates(&self, space_id: &str, peer: &[u8]) -> Result<Vec<u8>, String>;
     fn import_updates(&self, space_id: &str, bytes: &[u8]) -> Result<(), String>;
@@ -230,6 +262,10 @@ impl SpaceDocDataSource for SpaceDocScope {
     fn complete_quest_moves(&self) -> Result<(), String> {
         Err("Quest move recovery requires all spaces.".into())
     }
+    fn list_quest_moves(&self, space: &str, local_key: &str) -> Result<Vec<QuestMove>, String> {
+        self.check(space)?;
+        self.source.list_quest_moves(space, local_key)
+    }
     fn write_occurrence(&self, id: &str, day: &QuestOccurrence) -> Result<(), String> {
         self.check(id)?;
         self.source.write_occurrence(id, day)
@@ -254,6 +290,30 @@ impl SpaceDocDataSource for SpaceDocScope {
         self.check(space)?;
         self.source
             .record_space_device(space, vector, peer, key, kind, local_key)
+    }
+    fn list_quest_devices(
+        &self,
+        space: &str,
+        peer: &SpacePeer<'_>,
+    ) -> Result<Vec<QuestDevice>, String> {
+        self.check(space)?;
+        self.source.list_quest_devices(space, peer)
+    }
+    fn accept_quest_device(
+        &self,
+        device: &QuestDevice,
+        peer: &SpacePeer<'_>,
+    ) -> Result<bool, String> {
+        self.check(&device.space_id)?;
+        self.source.accept_quest_device(device, peer)
+    }
+    fn set_quest_device_accepted(
+        &self,
+        device: &QuestDevice,
+        peer: &SpacePeer<'_>,
+    ) -> Result<(), String> {
+        self.check(&device.space_id)?;
+        self.source.set_quest_device_accepted(device, peer)
     }
     fn compare_version_vector(&self, id: &str, peer: &[u8]) -> Result<bool, String> {
         self.check(id)?;

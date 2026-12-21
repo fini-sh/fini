@@ -238,6 +238,10 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
         }
         Ok(())
     }
+    fn sync_updates(&self, id: &str) -> Result<(), String> {
+        let _lock = self.lock.lock().map_err(|error| error.to_string())?;
+        LoroSpaceDocDataSource::sync_directory(&self.path(id)?.join("updates"))
+    }
     fn list_history(&self, id: &str, space: &str, field: &str) -> Result<Vec<Quest>, String> {
         let _lock = self.lock.lock().map_err(|e| e.to_string())?;
         let doc = self.read(id, false)?;
