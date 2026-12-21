@@ -15,6 +15,17 @@ diesel::table! {
 }
 
 diesel::table! {
+    quest_moves (quest_id) {
+        quest_id             -> Text,
+        source_space_id      -> Text,
+        source_number        -> Text,
+        destination_space_id -> Text,
+        destination_number   -> Text,
+        confirmed            -> Bool,
+    }
+}
+
+diesel::table! {
     quest_occurrences (quest_id, period_key) {
         quest_id       -> Text,
         period_key     -> Text,

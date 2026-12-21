@@ -529,7 +529,7 @@ pub mod iroh_link {
     /// quest's `order_rank` is a rank key (text), not a decimal. Version 7:
     /// space version vectors and Loro updates replace entity events. Version 8:
     /// updates travel in chunks; sync permission stays local to each device.
-    pub const SYNC_ALPN: &[u8] = b"fini/sync/8";
+    pub const SYNC_ALPN: &[u8] = b"fini/sync/9";
 
     /// An empty frame: the dialer's first write, so that the acceptor sees the
     /// stream before the first real frame. Not a message; `recv` skips it.

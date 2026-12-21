@@ -85,11 +85,20 @@ const EXCHANGE_END_RECHECK: Duration = Duration::from_secs(60);
 pub const PEER_NOT_REACHABLE: &str = "The other device is not reachable right now";
 
 /// What can go through a running session's mailbox.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum SessionCommand {
     /// A frame for the peer.
     Forward(PeerFrame),
+    SendUpdates(PeerFrame, Arc<[u8]>),
+}
+
+impl SessionCommand {
+    fn frame(&self) -> &PeerFrame {
+        match self {
+            Self::Forward(frame) | Self::SendUpdates(frame, _) => frame,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -153,7 +162,7 @@ struct Sessions {
     /// One session for each (peer, channel kind) at most (ADR-0008 D10).
     running: HashMap<(String, ChannelKind), SessionSender>,
     /// Frames that wait for the next session with each peer.
-    pending_frames: HashMap<String, Vec<PeerFrame>>,
+    pending_frames: HashMap<String, Vec<SessionCommand>>,
     peer_version_vectors: HashMap<(String, String), Vec<u8>>,
     incoming_updates: Vec<(String, String, Vec<u8>)>,
     pending_updates: HashMap<String, (state::SpaceState, bool)>,
@@ -634,12 +643,7 @@ impl SpaceSyncService {
         // since, for the next session.
         let mut left_over = Vec::new();
         for frame in queued {
-            if !left_over.is_empty()
-                || sender
-                    .frames
-                    .try_send(SessionCommand::Forward(frame.clone()))
-                    .is_err()
-            {
+            if !left_over.is_empty() || sender.frames.try_send(frame.clone()).is_err() {
                 left_over.push(frame);
             }
         }
@@ -714,23 +718,22 @@ impl SpaceSyncService {
     fn forward(
         sessions: &Sessions,
         peer_device_id: &str,
-        frame: PeerFrame,
+        frame: SessionCommand,
         order: [ChannelKind; 2],
     ) -> bool {
         order
             .into_iter()
             .filter_map(|kind| sessions.running.get(&(peer_device_id.to_string(), kind)))
             .next()
-            .is_some_and(|sender| {
-                sender
-                    .frames
-                    .try_send(SessionCommand::Forward(frame))
-                    .is_ok()
-            })
+            .is_some_and(|sender| sender.frames.try_send(frame).is_ok())
     }
 
     /// Sends a frame now or retains it in memory until a session can take it.
     pub fn queue_for_peer(&self, peer_device_id: &str, frame: PeerFrame) {
+        self.send_command(peer_device_id, SessionCommand::Forward(frame));
+    }
+
+    fn send_command(&self, peer_device_id: &str, frame: SessionCommand) {
         let order = self.channel_order_for(peer_device_id);
         let sent = {
             let Ok(mut sessions) = self.sessions.lock() else {
@@ -786,11 +789,7 @@ impl SpaceSyncService {
             };
             let queue = sessions.pending_frames.entry(peer_device_id).or_default();
             while let Some(frame) = queue.first() {
-                if sender
-                    .frames
-                    .try_send(SessionCommand::Forward(frame.clone()))
-                    .is_err()
-                {
+                if sender.frames.try_send(frame.clone()).is_err() {
                     break;
                 }
                 queue.remove(0);
@@ -922,10 +921,17 @@ impl SpaceSyncService {
             })
             .unwrap_or_default();
 
+        let key = link.peer_key();
         match link.remove_sender() {
             Ok(mut sender) => {
                 // One writer future completes each frame before it reads the next queued frame.
-                let outbound = self.send_session_frames(sender.as_mut(), rx, peer_device_id, kind);
+                let outbound = self.send_session_frames(
+                    sender.as_mut(),
+                    rx,
+                    peer_device_id,
+                    kind,
+                    key.as_deref(),
+                );
                 tokio::pin!(outbound);
                 let mut comparison = tokio::time::interval(COMPARE_INTERVAL);
                 loop {
@@ -982,6 +988,7 @@ impl SpaceSyncService {
         mut rx: mpsc::Receiver<SessionCommand>,
         peer_device_id: &str,
         kind: ChannelKind,
+        key: Option<&str>,
     ) -> Result<(), String> {
         // Keep the diagnostic address before queued session frames.
         if kind == ChannelKind::Network {
@@ -992,15 +999,41 @@ impl SpaceSyncService {
                     .await?;
             }
         }
-        while let Some(SessionCommand::Forward(frame)) = rx.recv().await {
+        while let Some(command) = rx.recv().await {
+            let (frame, vector) = match command {
+                SessionCommand::Forward(frame) => (frame, None),
+                SessionCommand::SendUpdates(frame, vector) => (frame, Some(vector)),
+            };
             // A queued frame cannot keep an ended local mapping alive.
             let allowed = self.channels.is_enabled(peer_device_id, kind)
                 && match &frame {
-                    PeerFrame::SpaceVersionVector { space_id, .. }
-                    | PeerFrame::SpaceUpdates { space_id, .. } => self
-                        .mappings
-                        .is_active(peer_device_id, space_id)
-                        .unwrap_or(false),
+                    PeerFrame::SpaceVersionVector {
+                        space_id,
+                        version_vector,
+                    } => {
+                        self.devices.has_pinned_key(peer_device_id, key)
+                            && self
+                                .mappings
+                                .is_active(peer_device_id, space_id)
+                                .unwrap_or(false)
+                            && self.docs.version_vector(space_id).is_ok_and(|vector| {
+                                STANDARD.encode(vector).as_str() == version_vector
+                            })
+                    }
+                    PeerFrame::SpaceUpdates { space_id, .. } => {
+                        key.zip(vector).is_some_and(|(key, vector)| {
+                            self.spaces
+                                .record_space_device(
+                                    space_id,
+                                    &vector,
+                                    peer_device_id,
+                                    key,
+                                    kind,
+                                    &self.identity.endpoint_id,
+                                )
+                                .unwrap_or(false)
+                        })
+                    }
                     PeerFrame::SpaceMappingUpdate {
                         mapped_space_ids, ..
                     } => mapped_space_ids
@@ -1355,20 +1388,29 @@ impl SpaceSyncService {
                 self.mappings.record_synced(peer, space, &utc_now())?;
             }
         } else {
+            let vector = self.docs.version_vector(space)?;
             let updates = self.docs.export_updates(space, bytes)?;
             if !updates.is_empty() {
+                if self.docs.version_vector(space)? != vector {
+                    self.start_comparison();
+                    return Ok(());
+                }
+                let vector: Arc<[u8]> = vector.into();
                 let update_id = uuid::Uuid::new_v4().to_string();
                 let chunk_len = crate::services::channel_service::iroh_link::MAX_FRAME_LEN / 2;
                 for (index, chunk) in updates.chunks(chunk_len).enumerate() {
-                    self.queue_for_peer(
+                    self.send_command(
                         peer,
-                        PeerFrame::SpaceUpdates {
-                            space_id: space.to_string(),
-                            updates: STANDARD.encode(chunk),
-                            update_id: update_id.clone(),
-                            offset: index * chunk_len,
-                            total_len: updates.len(),
-                        },
+                        SessionCommand::SendUpdates(
+                            PeerFrame::SpaceUpdates {
+                                space_id: space.to_string(),
+                                updates: STANDARD.encode(chunk),
+                                update_id: update_id.clone(),
+                                offset: index * chunk_len,
+                                total_len: updates.len(),
+                            },
+                            Arc::clone(&vector),
+                        ),
                     );
                 }
             }
@@ -1785,7 +1827,7 @@ impl SpaceSyncService {
             mapping::set_mappings(&self.devices, &self.spaces, &self.mappings, peer, desired)?;
         if let Ok(mut sessions) = self.sessions.lock() {
             if let Some(frames) = sessions.pending_frames.get_mut(peer) {
-                frames.retain(|frame| match frame {
+                frames.retain(|command| match command.frame() {
                     PeerFrame::SpaceVersionVector { space_id, .. }
                     | PeerFrame::SpaceUpdates { space_id, .. } => mapped.contains(space_id),
                     _ => true,
@@ -1859,17 +1901,11 @@ impl SpaceSyncService {
                     .unwrap_or_else(|| mapping::placeholder_space_name(&remote_space_id));
                 mapping::create_space(self.docs.as_ref(), &self.spaces, &remote_space_id, &name)?;
             }
-            SpaceResolutionMode::UseExisting => mapping::move_space(
-                self.docs.as_ref(),
-                &self.spaces,
-                &self.quests,
-                &self.mappings,
-                existing_space_id
-                    .as_deref()
-                    .ok_or("existing_space_id is required")?,
-                &remote_space_id,
-                remote_space_name.as_deref(),
-            )?,
+            SpaceResolutionMode::UseExisting => {
+                if existing_space_id.as_deref() != Some(remote_space_id.as_str()) {
+                    return Err("Fini cannot use a space with a different ID.".into());
+                }
+            }
         }
         let mut desired = self.mappings.active(peer)?;
         desired.push(remote_space_id);

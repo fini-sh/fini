@@ -16,7 +16,7 @@ use fresh_schema::FreshSchema;
 #[path = "db/space-docs-import.rs"]
 pub mod space_docs_import;
 pub use space_docs_import::Migrations;
-use space_docs_import::SpaceDocsImport;
+use space_docs_import::{QuestDocsImport, SpaceDocsImport};
 #[cfg(target_os = "android")]
 pub const APP_DATA_DIR_NAME: &str = "com.fini.app";
 #[cfg(not(target_os = "android"))]
@@ -153,6 +153,20 @@ impl DbPool {
         )))
         .get_result::<String>(conn)
         .map_err(|err| err.to_string())
+    }
+
+    fn compare_foreign_keys(
+        conn: &mut SqliteConnection,
+        before: &BTreeSet<(String, String, String)>,
+    ) -> Result<(), String> {
+        let after = Self::foreign_key_violations(conn)?;
+        let violations = after.difference(before).count();
+        if violations != 0 {
+            return Err(format!(
+                "database migration has {violations} new foreign key violations"
+            ));
+        }
+        Ok(())
     }
 
     pub fn get(&self) -> Result<DbConnection, String> {
@@ -343,6 +357,7 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
     let mut published = false;
     let mut record = None;
     let mut fresh_record = false;
+    let mut sql_only = false;
     let data_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -373,37 +388,51 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
                 if pending.is_empty() {
                     return Ok(());
                 }
-                let before = DbPool::foreign_key_violations(conn)?;
                 let imports_docs = pending
                     .iter()
-                    .any(|migration| migration.name().version().to_string() == "00000000000032");
-                let migrations = if imports_docs {
-                    let reuse = match std::fs::symlink_metadata(&root) {
-                        Ok(_) => {
-                            let record = record.as_ref().ok_or_else(|| format!(
-                                "cannot migrate database while {} exists without an ownership record; existing space files are unchanged",
-                                root.display()
-                            ))?;
-                            SpaceDocsImport::compare_files(&root, record)?;
-                            true
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                        Err(err) => return Err(err.to_string()),
-                    };
-                    if reuse {
-                        Migrations::new(path).reuse_space_docs()
-                    } else {
-                        files = Some(tempfile::tempdir_in(data_dir).map_err(|err| err.to_string())?);
-                        Migrations::new(
-                            &files
-                                .as_ref()
-                                .ok_or("missing migration folder")?
-                                .path()
-                                .join("fini.db"),
-                        )
+                    .any(|migration| migration.name().version().to_string() == FreshSchema::VERSION);
+                if !imports_docs {
+                    return Ok(());
+                }
+                QuestDocsImport::new(path).make_sure_quest_files_are_absent()?;
+                let before = DbPool::foreign_key_violations(conn)?;
+                if seed.is_none() && record.is_none()
+                    && matches!(std::fs::symlink_metadata(&root), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    // SQL migrations can make new IDs. Keep them before migration 32 writes files.
+                    let earlier = pending.into_iter()
+                        .filter(|migration| migration.name().version().to_string().as_str() < FreshSchema::VERSION)
+                        .collect::<Vec<_>>();
+                    if !earlier.is_empty() {
+                        conn.run_migrations(&earlier).map_err(|err| err.to_string())?;
+                        DbPool::compare_foreign_keys(conn, &before)?;
+                        sql_only = true;
+                        return Ok(());
                     }
+                }
+                let reuse = match std::fs::symlink_metadata(&root) {
+                    Ok(_) => {
+                        let record = record.as_ref().ok_or_else(|| format!(
+                            "cannot migrate database while {} exists without an ownership record; existing space files are unchanged",
+                            root.display()
+                        ))?;
+                        SpaceDocsImport::compare_files(&root, record)?;
+                        true
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(err) => return Err(err.to_string()),
+                };
+                let migrations = if reuse {
+                    Migrations::new(path).reuse_space_docs()
                 } else {
-                    Migrations::new(path)
+                    files = Some(tempfile::tempdir_in(data_dir).map_err(|err| err.to_string())?);
+                    Migrations::new(
+                        &files
+                            .as_ref()
+                            .ok_or("missing migration folder")?
+                            .path()
+                            .join("fini.db"),
+                    )
                 };
                 if let Some(seed) = &seed {
                     seed.create_sql(conn)?;
@@ -411,16 +440,15 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
                         seed.create_docs(files.path())?;
                     }
                 }
+                let migrations = if seed.is_some() {
+                    migrations
+                } else {
+                    migrations.through_space_docs()
+                };
                 conn.run_pending_migrations(migrations)
                     .map_err(|err| format!("failed to run database migrations: {err}"))?;
-                let after = DbPool::foreign_key_violations(conn)?;
-                let violations = after.difference(&before).count();
-                if violations != 0 {
-                    return Err(format!(
-                        "database migration has {violations} new foreign key violations"
-                    ));
-                }
-                if imports_docs {
+                DbPool::compare_foreign_keys(conn, &before)?;
+                {
                     // Fresh seeds have no historical SQL source rows.
                     let source_hash = match &seed {
                         Some(seed) => seed.source_hash()?,
@@ -524,10 +552,15 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
             Ok(())
         })?;
     }
+    migration_result?;
+    if sql_only {
+        drop(conn);
+        return try_open_db_at_path_once(path);
+    }
+    QuestDocsImport::new(path).write(&mut conn)?;
     diesel::sql_query("PRAGMA foreign_keys = ON")
         .execute(&mut conn)
         .map_err(|err| err.to_string())?;
-    migration_result?;
     Ok(conn)
 }
 
@@ -949,38 +982,7 @@ mod tests {
     #[test]
     fn v2_numeric_id_db_migrates_to_text_ids_without_data_loss() {
         let db_path = temp_db_path("v2-numeric-id-db-migrates-to-text-ids");
-
-        let mut conn = SqliteConnection::establish(db_path.to_str().expect("valid temp db path"))
-            .expect("open v2 db path");
-
-        diesel::sql_query("PRAGMA foreign_keys = ON")
-            .execute(&mut conn)
-            .expect("enable foreign keys on v2 db");
-
-        execute_sql_script(
-            &mut conn,
-            include_str!("../../migrations/00000000000001_init/up.sql"),
-        );
-        execute_sql_script(
-            &mut conn,
-            include_str!("../../migrations/00000000000002_quest_model_v2/up.sql"),
-        );
-
-        diesel::sql_query(
-            "CREATE TABLE IF NOT EXISTS __diesel_schema_migrations (
-                version VARCHAR(50) PRIMARY KEY NOT NULL,
-                run_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )",
-        )
-        .execute(&mut conn)
-        .expect("create migrations metadata table");
-        diesel::sql_query(
-            "INSERT INTO __diesel_schema_migrations (version) VALUES
-                ('00000000000001'),
-                ('00000000000002')",
-        )
-        .execute(&mut conn)
-        .expect("seed applied v2 migration versions");
+        let mut conn = migrations_tests::open_prior_db(&db_path, "00000000000002");
 
         diesel::sql_query("INSERT INTO spaces (id, name, item_order) VALUES (7, 'V2 Custom', 7)")
             .execute(&mut conn)
@@ -1031,6 +1033,12 @@ mod tests {
             "v2 quest payload must be preserved"
         );
 
+        use crate::repositories::{LoroSpaceDocDataSource, SpaceDocDataSource};
+        let source = LoroSpaceDocDataSource::new(db_path.parent().unwrap()).unwrap();
+        let live = source.list_quests(&migrated_space_id).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].id, *quest_id);
+        assert_eq!(live[0].description, *description);
         let _ = std::fs::remove_file(db_path);
     }
 

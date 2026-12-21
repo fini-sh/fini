@@ -1,4 +1,4 @@
-use crate::models::{Quest, QuestOccurrence, Space};
+use crate::models::{ChannelKind, Quest, QuestOccurrence, Space};
 
 /// The stored space data. Reads include deleted keys; repositories select
 /// one copy per quest id before they apply public filters.
@@ -55,8 +55,17 @@ pub trait SpaceDocDataSource: Send + Sync {
     fn create_space(&self, space: &Space) -> Result<(), String>;
     fn update_space(&self, space: &Space) -> Result<(), String>;
     fn delete_space(&self, space_id: &str) -> Result<(), String>;
+    fn create_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String>;
     fn write_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String>;
+    fn update_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String>;
     fn delete_quest(&self, space_id: &str, quest_id: &str) -> Result<(), String>;
+    fn record_quest_move(
+        &self,
+        quest_id: &str,
+        source: &str,
+        destination: &str,
+    ) -> Result<bool, String>;
+    fn complete_quest_moves(&self) -> Result<(), String>;
     fn write_occurrence(&self, space_id: &str, occurrence: &QuestOccurrence) -> Result<(), String>;
     fn delete_occurrence(
         &self,
@@ -65,6 +74,17 @@ pub trait SpaceDocDataSource: Send + Sync {
         period_key: &str,
     ) -> Result<(), String>;
     fn version_vector(&self, space_id: &str) -> Result<Vec<u8>, String>;
+    /// Record the local device before a content frame goes to a peer.
+    /// The session supplies the peer key.
+    fn record_space_device(
+        &self,
+        space: &str,
+        vector: &[u8],
+        peer: &str,
+        key: &str,
+        kind: ChannelKind,
+        local_key: &str,
+    ) -> Result<bool, String>;
     fn compare_version_vector(&self, space_id: &str, peer: &[u8]) -> Result<bool, String>;
     fn export_updates(&self, space_id: &str, peer: &[u8]) -> Result<Vec<u8>, String>;
     fn import_updates(&self, space_id: &str, bytes: &[u8]) -> Result<(), String>;
@@ -181,13 +201,34 @@ impl SpaceDocDataSource for SpaceDocScope {
         self.check(id)?;
         self.source.delete_space(id)
     }
+    fn create_quest(&self, id: &str, quest: &Quest) -> Result<(), String> {
+        self.check(id)?;
+        self.source.create_quest(id, quest)
+    }
     fn write_quest(&self, id: &str, quest: &Quest) -> Result<(), String> {
         self.check(id)?;
         self.source.write_quest(id, quest)
     }
+    fn update_quest(&self, id: &str, quest: &Quest) -> Result<(), String> {
+        self.check(id)?;
+        self.source.update_quest(id, quest)
+    }
     fn delete_quest(&self, id: &str, quest: &str) -> Result<(), String> {
         self.check(id)?;
         self.source.delete_quest(id, quest)
+    }
+    fn record_quest_move(
+        &self,
+        quest_id: &str,
+        source: &str,
+        destination: &str,
+    ) -> Result<bool, String> {
+        self.check(source)?;
+        self.check(destination)?;
+        self.source.record_quest_move(quest_id, source, destination)
+    }
+    fn complete_quest_moves(&self) -> Result<(), String> {
+        Err("Quest move recovery requires all spaces.".into())
     }
     fn write_occurrence(&self, id: &str, day: &QuestOccurrence) -> Result<(), String> {
         self.check(id)?;
@@ -200,6 +241,19 @@ impl SpaceDocDataSource for SpaceDocScope {
     fn version_vector(&self, id: &str) -> Result<Vec<u8>, String> {
         self.check(id)?;
         self.source.version_vector(id)
+    }
+    fn record_space_device(
+        &self,
+        space: &str,
+        vector: &[u8],
+        peer: &str,
+        key: &str,
+        kind: ChannelKind,
+        local_key: &str,
+    ) -> Result<bool, String> {
+        self.check(space)?;
+        self.source
+            .record_space_device(space, vector, peer, key, kind, local_key)
     }
     fn compare_version_vector(&self, id: &str, peer: &[u8]) -> Result<bool, String> {
         self.check(id)?;

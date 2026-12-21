@@ -370,7 +370,7 @@ impl QuestRepository {
             .find_active(id)?
             .ok_or("cannot set Focus on non-active quest")?;
         quest.updated_at = utc_now();
-        self.docs.write_quest(&quest.space_id, &quest)?;
+        self.docs.update_quest(&quest.space_id, &quest)?;
         self.record_focus_history(id, &quest.space_id, trigger, None)?;
         self.resolved(id)
     }
@@ -416,76 +416,33 @@ impl QuestRepository {
             deleted_at: None,
             moved_to: None,
         };
-        self.docs.write_quest(&quest.space_id, &quest)?;
+        self.docs.create_quest(&quest.space_id, &quest)?;
         self.resolved(&quest.id)
     }
 
-    /// Write archive values as new edits and move other live copies to the destination.
+    /// Write archive values as new edits in the destination space.
     pub fn import_quest(&self, quest: &Quest) -> Result<(), String> {
         validate_metadata(quest.energy, quest.priority)?;
-        let spaces = self.docs.list_spaces()?;
-        if !spaces.iter().any(|space| space.id == quest.space_id) {
-            return Err("destination space not found".to_string());
+        if quest.moved_to.is_some() {
+            return Err("quest document format does not match".into());
         }
-        let previous = self.docs.get_quest(&quest.id)?;
-        if previous
-            .as_ref()
-            .is_some_and(|source| source.moved_to.is_some())
-            && quest.moved_to.is_none()
-        {
-            return Err("cannot restore a moved quest id from a backup".to_string());
-        }
-        if quest.moved_to.is_some() && quest.deleted_at.is_none() {
-            return Err("a moved quest must have a deletion record".to_string());
-        }
-        let marks = match previous {
-            Some(source) if source.space_id != quest.space_id => self
-                .docs
-                .list_occurrences(&source.space_id)?
-                .into_iter()
-                .filter(|mark| mark.quest_id == quest.id)
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        };
-        let mut sources = Vec::new();
-        for space in spaces.iter().filter(|space| space.id != quest.space_id) {
-            for source in self
-                .docs
-                .list_quests(&space.id)?
-                .into_iter()
-                .filter(|source| source.id == quest.id)
-            {
-                if quest.moved_to.is_none()
-                    && quest.deleted_at.is_some()
-                    && source.space_id.as_bytes() < quest.space_id.as_bytes()
-                {
-                    return Err(
-                        "This deleted backup quest has another stored copy in a smaller space id. Keep the local quest, or restore the backup quest before export."
-                            .to_string(),
-                    );
-                }
-                if source.deleted_at.is_none() {
-                    sources.push(source);
-                }
+        self.docs.space(&quest.space_id)?;
+        if let Some(source) = self.docs.get_quest(&quest.id)? {
+            if source.space_id != quest.space_id {
+                return Err("The quest is in a different space.".into());
             }
+            return self.docs.update_quest(&quest.space_id, quest);
         }
-        self.docs.write_quest(&quest.space_id, quest)?;
-        for mark in marks {
-            self.docs.write_occurrence(&quest.space_id, &mark)?;
-        }
-        // Keep source values and history for archive copies with the same id.
-        for mut source in sources {
-            source.deleted_at = Some(utc_now());
-            self.docs.write_quest(&source.space_id, &source)?;
-        }
-        Ok(())
+        self.docs.write_quest(&quest.space_id, quest)
     }
 
-    fn write_fields(&self, id: &str, input: UpdateQuestInput) -> Result<(Quest, Quest), String> {
-        self.write_patch(id, QuestUpdatePatch::unchanged(input))
-    }
     fn write_patch(&self, id: &str, patch: QuestUpdatePatch) -> Result<(Quest, Quest), String> {
         let previous = self.get(id)?;
+        if let Some(destination) = patch.input.space_id.as_deref() {
+            if destination != previous.space_id {
+                return Err("The quest space changed. Read the quest and try again.".into());
+            }
+        }
         let mut quest = previous.clone();
         let input = patch.input;
         if let Some(title) = input.title {
@@ -531,57 +488,14 @@ impl QuestRepository {
         quest.is_checklist =
             !checklist::parse(quest.description.as_deref().unwrap_or_default()).is_empty();
         validate_metadata(quest.energy, quest.priority)?;
-        if let Some(destination) = input.space_id.filter(|space| space != &previous.space_id) {
-            if !self
-                .docs
-                .list_spaces()?
-                .iter()
-                .any(|space| space.id == destination)
-            {
-                return Err("destination space not found".to_string());
-            }
-            quest.space_id = destination;
-            quest = self.move_space_quest(&previous, quest)?;
-        } else if quest != previous {
+        if quest != previous {
             quest.updated_at = utc_now();
-            self.docs.write_quest(&quest.space_id, &quest)?;
+            self.docs.update_quest(&quest.space_id, &quest)?;
         }
         Ok((previous, quest))
     }
-    pub fn move_space_quests(&self, from: &str, to: &str) -> Result<(), String> {
-        if from == to {
-            return Ok(());
-        }
-        if !self.docs.list_spaces()?.iter().any(|space| space.id == to) {
-            return Err("destination space not found".to_string());
-        }
-        for source in self.docs.list_quests(from)? {
-            if source.moved_to.is_some() {
-                continue;
-            }
-            let mut destination = source.clone();
-            destination.space_id = to.to_string();
-            self.move_space_quest(&source, destination)?;
-        }
-        Ok(())
-    }
-    fn move_space_quest(&self, source: &Quest, mut destination: Quest) -> Result<Quest, String> {
-        let marks = self.docs.list_occurrences(&source.space_id)?;
-        destination.id = uuid::Uuid::new_v4().to_string();
-        destination.updated_at = utc_now();
-        destination.moved_to = None;
-        self.docs.write_quest(&destination.space_id, &destination)?;
-        for mut mark in marks.into_iter().filter(|mark| mark.quest_id == source.id) {
-            mark.quest_id = destination.id.clone();
-            self.docs.write_occurrence(&destination.space_id, &mark)?;
-        }
-        let mut source = source.clone();
-        source.deleted_at = Some(utc_now());
-        source.updated_at = utc_now();
-        source.moved_to = Some(destination.id.clone());
-        self.docs.write_quest(&source.space_id, &source)?;
-        self.move_quest_references(&source.id, &destination.id)?;
-        Ok(destination)
+    pub fn complete_quest_moves(&self) -> Result<(), String> {
+        self.docs.complete_quest_moves()
     }
     /// Repeat this device-row write after a peer move or a failed local SQL write.
     pub fn move_quest_references(&self, source_id: &str, quest_id: &str) -> Result<(), String> {
@@ -668,14 +582,14 @@ impl QuestRepository {
     pub fn delete(&self, id: &str) -> Result<Quest, String> {
         let mut quest = self.get(id)?;
         quest.deleted_at = Some(utc_now());
-        self.docs.write_quest(&quest.space_id, &quest)?;
+        self.docs.update_quest(&quest.space_id, &quest)?;
         Ok(quest)
     }
     pub fn restore(&self, id: &str) -> Result<Quest, String> {
         let mut quest = self.find_stored(id)?.ok_or("quest not found")?;
         if quest.deleted_at.is_some() {
             quest.deleted_at = None;
-            self.docs.write_quest(&quest.space_id, &quest)?;
+            self.docs.update_quest(&quest.space_id, &quest)?;
         }
         self.get(id)
     }
@@ -769,7 +683,7 @@ impl QuestRepository {
             if key.len() <= Rank::MAX_KEY_LEN {
                 quest.order_rank = key;
                 quest.updated_at = utc_now();
-                self.docs.write_quest(&quest.space_id, &quest)?;
+                self.docs.update_quest(&quest.space_id, &quest)?;
                 return Ok(vec![id.to_string()]);
             }
         }
@@ -785,7 +699,7 @@ impl QuestRepository {
                 } else {
                     written.push(row.id.clone());
                 }
-                self.docs.write_quest(&row.space_id, &row)?;
+                self.docs.update_quest(&row.space_id, &row)?;
             }
         }
         Ok(written)
@@ -818,23 +732,26 @@ impl QuestRepository {
         origin: Option<&str>,
     ) -> Result<QuestChange, String> {
         validate_optional_metadata(patch.input.energy, patch.input.priority)?;
-        let quest = self.get(id)?;
+        let mut quest = self.get(id)?;
+        if let Some(destination) = patch.input.space_id.as_deref() {
+            if destination != quest.space_id {
+                if !self
+                    .docs
+                    .record_quest_move(id, &quest.space_id, destination)?
+                {
+                    return Err("Fini recorded the quest move. It did not change the quest.".into());
+                }
+                quest = self.get(id)?;
+                if quest.space_id != destination {
+                    return Err("The quest space changed. Read the quest and try again.".into());
+                }
+            }
+        }
         let marks = self.occurrences(id)?;
         let Some(repeating) = RepeatingQuest::new(&quest, &marks) else {
             return self.update_one_time(quest, patch, origin);
         };
-        if patch
-            .input
-            .space_id
-            .as_ref()
-            .is_some_and(|space| space != &quest.space_id)
-        {
-            let mut patch = patch;
-            let mut input = UpdateQuestInputBuilder::default().build();
-            input.space_id = patch.input.space_id.take();
-            let (_, moved) = self.write_fields(id, input)?;
-            return self.update(&moved.id, patch, scope, period_key, origin);
-        }
+
         match patch.input.status.as_deref() {
             Some(OCCURRENCE_COMPLETED) | Some(OCCURRENCE_ABANDONED) => {
                 let day = period_key
