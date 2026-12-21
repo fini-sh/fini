@@ -46,13 +46,14 @@ const renderFlags = computed(() => ({
   checklist: props.quest.is_checklist,
   energy: props.quest.status === "active" && props.quest.energy !== "medium",
   priority: props.quest.status === "active" && props.quest.priority !== "medium",
-  reminder: reminderOpen.value,
-  scope: !!pendingScopeAction.value,
+  reminder: reminderOpen.value && store.ready,
+  scope: !!pendingScopeAction.value && store.ready,
 }));
 
 // ── Context menu ──────────────────────────────────────────────────────────────
 
 function onContextMenu(e: MouseEvent) {
+  if (!store.ready) return;
   contextMenu.open(e, questMenu.items.value);
 }
 
@@ -65,6 +66,7 @@ function closeScope() {
 }
 
 async function updateQuest(patch: UpdateQuestInput) {
+  if (!store.ready) return;
   const quest = props.quest;
   if (isRepeating(quest) && patch.description !== undefined && !patch.scope) {
     pendingScopeAction.value = { quest, patch };
@@ -74,6 +76,7 @@ async function updateQuest(patch: UpdateQuestInput) {
 }
 
 async function onScopeChosen(scope: EditScope) {
+  if (!store.ready) return;
   const action = pendingScopeAction.value;
   pendingScopeAction.value = null;
   if (!action) return;
@@ -93,10 +96,12 @@ function checklistBadgeText(): string {
 // ── Active actions ────────────────────────────────────────────────────────────
 
 async function completeQuest() {
+  if (!store.ready) return;
   await store.updateQuest(props.quest.id, { status: "completed" });
 }
 
 async function setFocus() {
+  if (!store.ready) return;
   await store.setFocus(props.quest.id);
 }
 
@@ -104,6 +109,7 @@ async function setFocus() {
 
 /** A closed day of a repeating quest opens that day again (ADR-0012). */
 async function updateStatus() {
+  if (!store.ready) return;
   const periodKey = isRepeating(props.quest) ? props.quest.due ?? undefined : undefined;
   await store.updateQuest(props.quest.id, { status: "active", period_key: periodKey });
 }
@@ -113,10 +119,13 @@ async function updateStatus() {
 const reminderOpen = ref(false);
 
 async function onReminderSave(payload: { due: string | null; due_time: string | null; repeat_rule: string | null }) {
+  if (!store.ready) return;
+  const quest = props.quest;
   if (!(await ensureReminderNotificationsAllowed(payload))) {
     return;
   }
-  await store.updateQuest(props.quest.id, payload);
+  if (!store.ready) return;
+  await store.updateQuest(quest.id, payload);
   reminderOpen.value = false;
 }
 
@@ -195,7 +204,7 @@ function pillText(): string {
     </span>
     <QuestMetadataButton v-if="renderFlags.energy" kind="energy" :model-value="quest.energy" readonly />
     <QuestMetadataButton v-if="renderFlags.priority" kind="priority" :model-value="quest.priority" readonly />
-    <span class="quest-space-badge badge badge-xs" :class="spaceCss(quest.space_id)">{{ spaceName(spaceStore.spaces, quest.space_id) }}</span>
+    <span class="quest-space-badge badge badge-xs" :class="spaceCss(quest.space_id)">{{ spaceName(spaceStore.status, quest.space_id) }}</span>
   </div>
 
   <!-- Expanded: full editor for standalone quests -->
@@ -203,7 +212,7 @@ function pillText(): string {
     v-else
     :key="editorKey"
     :quest="quest"
-    :space-name="spaceName(spaceStore.spaces, quest.space_id)"
+    :space-name="spaceName(spaceStore.status, quest.space_id)"
     :is-focus="store.activeQuest?.id === quest.id"
     :reminder-text="pillText()"
     :timestamp-text="quest.status !== 'active' ? formatTimestamp(quest.completed_at ?? quest.updated_at) : ''"

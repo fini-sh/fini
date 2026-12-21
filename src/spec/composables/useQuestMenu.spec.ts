@@ -1,13 +1,17 @@
 import { createPinia, setActivePinia } from "pinia";
+import { invoke } from "@tauri-apps/api/core";
 import { useQuestMenu } from "../../composables/useQuestMenu";
 import type { MenuItem } from "../../composables/useContextMenu";
 import { useQuestStore, type Quest } from "../../stores/quest";
 import { QuestStatus } from "../../utils/quest";
 import { localDateStr } from "../../utils/date";
+import { LoadState } from "../../utils/loading";
 
 jest.mock("@tauri-apps/api/core", () => ({
   invoke: jest.fn(),
 }));
+
+jest.mock("@tauri-apps/api/event", () => ({ listen: jest.fn().mockResolvedValue(jest.fn()) }));
 
 const TODAY = localDateStr(new Date());
 const DAILY = "daily";
@@ -37,6 +41,10 @@ function item(items: MenuItem[], label: string): MenuItem {
 describe("useQuestMenu", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+    jest.mocked(invoke).mockResolvedValue([
+      { id: "1", name: "Personal", state: LoadState.Ready, error: null },
+    ]);
+    useQuestStore().loaded = true;
   });
 
   it("shows Complete through today for a repeating quest with a missed day", () => {

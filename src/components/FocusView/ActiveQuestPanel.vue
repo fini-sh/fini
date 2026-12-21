@@ -4,7 +4,7 @@ import { CheckCircleIcon } from "@heroicons/vue/24/outline";
 import { isRepeating, useQuestStore, type Quest, type UpdateQuestInput } from "../../stores/quest";
 import { EditScope } from "../../utils/quest";
 import { localDateStr } from "../../utils/date";
-import { useSpaceStore, SPACE_COLOR_CLASS } from "../../stores/space";
+import { useSpaceStore, spaceName as catalogSpaceName, SPACE_COLOR_CLASS } from "../../stores/space";
 import { useContextMenu } from "../../composables/useContextMenu";
 import { hasMissedDays, useQuestMenu } from "../../composables/useQuestMenu";
 import { useReminderNotifications } from "../../composables/useReminderNotifications";
@@ -36,8 +36,8 @@ const renderFlags = computed(() => ({
   editor: expanded.value,
   energy: props.quest.energy !== "medium",
   priority: props.quest.priority !== "medium",
-  reminder: reminderOpen.value,
-  scope: !!pendingScopeAction.value,
+  reminder: reminderOpen.value && store.ready,
+  scope: !!pendingScopeAction.value && store.ready,
   // ADR-0012 D7: holding Complete on a repeating quest opens its menu.
   completeHoldMenu: isRepeating(props.quest),
   // One tap closes every open day through today; shown only when a day before today is open.
@@ -66,6 +66,7 @@ function closeEditor() {
 }
 
 async function updateQuest(patch: UpdateQuestInput) {
+  if (!store.ready) return;
   const quest = props.quest;
   if (isRepeating(quest) && patch.description !== undefined && !patch.scope) {
     pendingScopeAction.value = { quest, patch };
@@ -75,6 +76,7 @@ async function updateQuest(patch: UpdateQuestInput) {
 }
 
 async function updateChecklist(items: ChecklistItem[], checked: boolean) {
+  if (!store.ready) return;
   if (!checked) return;
   const recurring = isRepeating(props.quest);
   if (recurring && !props.quest.due) return;
@@ -85,6 +87,7 @@ async function updateChecklist(items: ChecklistItem[], checked: boolean) {
 }
 
 async function onScopeChosen(scope: EditScope) {
+  if (!store.ready) return;
   const action = pendingScopeAction.value;
   pendingScopeAction.value = null;
   if (!action) return;
@@ -92,16 +95,19 @@ async function onScopeChosen(scope: EditScope) {
 }
 
 function onContextMenu(e: MouseEvent) {
+  if (!store.ready) return;
   contextMenu.open(e, questMenu.items.value);
 }
 
 /** The menu of the Complete button (ADR-0012 D7). */
 function openCompleteMenu(e: MouseEvent) {
+  if (!store.ready) return;
   if (!renderFlags.value.completeHoldMenu) return;
   contextMenu.open(e, questMenu.completeMenu.value);
 }
 
 function startCompleteHold(event: PointerEvent) {
+  if (!store.ready) return;
   completeHoldOpenedMenu = false;
   if (!renderFlags.value.completeHoldMenu) return;
   completeHoldTimer = window.setTimeout(() => {
@@ -126,7 +132,7 @@ function onCompleteClick() {
 }
 
 function spaceName(): string {
-  return spaceStore.spaces.find((s) => s.id === props.quest.space_id)?.name ?? "";
+  return catalogSpaceName(spaceStore.status, props.quest.space_id);
 }
 
 function spaceCss(): string {
@@ -134,6 +140,7 @@ function spaceCss(): string {
 }
 
 function startHold(event: PointerEvent) {
+  if (!store.ready) return;
   const button = event.currentTarget as HTMLButtonElement;
   button.setPointerCapture(event.pointerId);
   button.classList.remove("released", "done");
@@ -158,6 +165,7 @@ function endHold(event: PointerEvent) {
 }
 
 function startMenuHold(event: PointerEvent) {
+  if (!store.ready) return;
   const button = event.currentTarget as HTMLButtonElement;
   button.setPointerCapture(event.pointerId);
   button.classList.remove("released", "done");
@@ -182,23 +190,29 @@ function endMenuHold(event: PointerEvent) {
 }
 
 async function completeQuest() {
+  if (!store.ready) return;
   await store.updateQuest(props.quest.id, { status: "completed" });
 }
 
 async function completeOpenDays() {
+  if (!store.ready) return;
   await store.completeOpenDays(props.quest.id);
 }
 
 async function abandonQuest() {
+  if (!store.ready) return;
   await store.updateQuest(props.quest.id, { status: "abandoned" });
 }
 
 async function onReminderSave(payload: { due: string | null; due_time: string | null; repeat_rule: string | null }) {
+  if (!store.ready) return;
+  const quest = props.quest;
   if (!(await ensureReminderNotificationsAllowed(payload))) {
     return;
   }
 
-  await store.updateQuest(props.quest.id, payload);
+  if (!store.ready) return;
+  await store.updateQuest(quest.id, payload);
   reminderOpen.value = false;
 }
 </script>
@@ -253,7 +267,7 @@ async function onReminderSave(payload: { due: string | null; due_time: string | 
 
     <div v-if="renderFlags.checklist" class="active-quest-checklist" @click.stop>
       <span class="badge badge-sm">{{ checklistProgress }}</span>
-      <ChecklistEditor :items="checklistItems" :mode="ChecklistMode.Compact" @change="updateChecklist" />
+      <ChecklistEditor :items="checklistItems" :disabled="!store.ready" :mode="ChecklistMode.Compact" @change="updateChecklist" />
     </div>
 
     <div class="active-quest-actions" :class="{ 'with-through-today': renderFlags.completeOpenDaysButton }">

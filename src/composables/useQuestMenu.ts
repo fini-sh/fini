@@ -10,7 +10,7 @@ import {
 } from "@heroicons/vue/24/outline";
 import type { MenuItem } from "./useContextMenu";
 import { isRepeating, useQuestStore, type Quest, type UpdateQuestInput } from "../stores/quest";
-import { SPACE_COLOR_CLASS, useSpaceStore } from "../stores/space";
+import { SPACE_COLOR_CLASS, spaceName, useSpaceStore } from "../stores/space";
 import { QuestStatus } from "../utils/quest";
 import { localDateStr } from "../utils/date";
 
@@ -51,7 +51,7 @@ export function useQuestMenu(source: MaybeRefOrGetter<Quest>) {
   const active = computed(() => quest.value.status === QuestStatus.Active);
   const closedDay = computed(() => isClosedDay(quest.value));
 
-  const update = (patch: UpdateQuestInput) => store.updateQuest(quest.value.id, patch);
+  const update = (patch: UpdateQuestInput) => store.ready ? store.updateQuest(quest.value.id, patch) : undefined;
 
   const complete = computed<MenuItem>(() => ({
     label: "Complete",
@@ -64,17 +64,17 @@ export function useQuestMenu(source: MaybeRefOrGetter<Quest>) {
     label: "Complete through today",
     icon: CheckCircleIcon,
     visible: hasMissedDays(quest.value),
-    action: () => store.completeOpenDays(quest.value.id),
+    action: () => store.ready ? store.completeOpenDays(quest.value.id) : undefined,
   }));
 
   const moveToSpace = computed<MenuItem>(() => ({
     label: "Move to space",
     icon: ArrowsRightLeftIcon,
     visible: !closedDay.value,
-    value: spaceStore.spaces.find((s) => s.id === quest.value.space_id)?.name,
-    disabled: spaceStore.spaces.length === 0,
-    children: spaceStore.spaces.map((s) => ({
-      label: s.name,
+    value: spaceName(spaceStore.status, quest.value.space_id),
+    disabled: !spaceStore.status.some((space) => spaceStore.spaceReady(space.id)),
+    children: spaceStore.status.filter((space) => spaceStore.spaceReady(space.id)).map((s) => ({
+      label: spaceName(spaceStore.status, s.id),
       selected: s.id === quest.value.space_id,
       spaceColor: spaceColorFromCss(SPACE_COLOR_CLASS[s.id]),
       action: s.id === quest.value.space_id ? undefined : () => update({ space_id: s.id }),
@@ -85,13 +85,13 @@ export function useQuestMenu(source: MaybeRefOrGetter<Quest>) {
   const items = computed<MenuItem[]>(() => [
     complete.value,
     completeThroughToday.value,
-    { label: "Set Focus", icon: BoltIcon, visible: active.value, action: () => store.setFocus(quest.value.id) },
+    { label: "Set Focus", icon: BoltIcon, visible: active.value, action: () => store.ready ? store.setFocus(quest.value.id) : undefined },
     { label: "Make active", icon: PlayIcon, visible: !active.value, action: () => update(activeStatusInput(quest.value)) },
     moveToSpace.value,
     { separator: true, visible: active.value },
     { label: "Abandon", icon: XMarkIcon, visible: active.value, action: () => update({ status: QuestStatus.Abandoned }) },
     { separator: true, visible: !closedDay.value },
-    { label: "Delete", icon: TrashIcon, danger: true, visible: !closedDay.value, action: () => store.deleteQuest(quest.value.id) },
+    { label: "Delete", icon: TrashIcon, danger: true, visible: !closedDay.value, action: () => store.ready ? store.deleteQuest(quest.value.id) : undefined },
   ]);
 
   /** The menu of the Complete button on Focus (ADR-0012 D7). */

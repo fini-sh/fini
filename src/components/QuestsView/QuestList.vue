@@ -80,6 +80,7 @@ function rowClass(quest: Quest): string {
 }
 
 function onPointerDown(event: PointerEvent, quest: Quest) {
+  if (!store.ready) return;
   dropped = false;
   const startsPress = props.reorderable && !press && !drag.value && event.button === 0;
   if (!startsPress || expandedId.value === store.questKey(quest)) return;
@@ -92,6 +93,7 @@ function onPointerDown(event: PointerEvent, quest: Quest) {
 }
 
 function startDrag() {
+  if (!store.ready) { stopListening(); return; }
   if (!press) return;
   const id = store.questId(press.id);
   const index = props.quests.findIndex((quest) => quest.id === id);
@@ -147,6 +149,7 @@ function placementAt(rows: Quest[], index: number): QuestPlacement | null {
 }
 
 async function dropRow(state: Drag) {
+  if (!store.ready) return;
   const from = props.quests.findIndex((quest) => quest.id === store.questId(state.id));
   if (from === -1) return;
   const placement = placementAt(rowsWithDrag(props.quests, state), state.index);

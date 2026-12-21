@@ -64,6 +64,7 @@ function restoreDescription() {
 defineExpose({ restoreDescription });
 
 function updateTitle() {
+  if (!store.ready) return;
   const value = title.value.trim();
   if (!value) {
     title.value = props.quest.title;
@@ -74,6 +75,7 @@ function updateTitle() {
 }
 
 function updateDescription() {
+  if (!store.ready) return;
   const value = description.value.trim() || null;
   description.value = value ?? "";
   if (value !== props.quest.description) emit("update", { description: value });
@@ -102,6 +104,7 @@ const checklistProgressPct = computed(() =>
 );
 
 function updateChecklist(items: ChecklistItem[], checked: boolean) {
+  if (!store.ready) return;
   emit("update", {
     description: serializeChecklist(items, props.quest.description) || null,
     scope: checked && props.isRecurring ? EditScope.Day : undefined,
@@ -110,8 +113,17 @@ function updateChecklist(items: ChecklistItem[], checked: boolean) {
 }
 
 function openHistory() {
+  if (!store.ready) return;
   historyOpen.value = true;
 }
+
+function completeQuest() { if (store.ready) emit("complete"); }
+function updateStatus() { if (store.ready) emit("updateStatus"); }
+function setFocus() { if (store.ready) emit("setFocus"); }
+function openReminder() { if (store.ready) emit("openReminder"); }
+function openMore(event: MouseEvent) { if (store.ready) emit("more", event); }
+function updateEnergy(value: Energy | Priority) { if (store.ready) emit("update", { energy: value as Energy }); }
+function updatePriority(value: Energy | Priority) { if (store.ready) emit("update", { priority: value as Priority }); }
 
 function closeHistory() {
   historyOpen.value = false;
@@ -132,20 +144,20 @@ const renderFlags = computed(() => ({
 </script>
 
 <template>
-  <div class="quest-editor" @click.stop>
+  <fieldset class="quest-editor" :disabled="!store.ready" @click.stop>
     <div class="quest-editor-title-row">
       <button
         v-if="renderFlags.closed"
         class="quest-editor-check"
         :class="{ completed: quest.status === 'completed', abandoned: quest.status === 'abandoned' }"
         aria-label="Make active"
-        @click.stop="emit('updateStatus')"
+        @click.stop="updateStatus"
       />
       <button
         v-else
         class="quest-editor-check"
         aria-label="Complete"
-        @click.stop="emit('complete')"
+        @click.stop="completeQuest"
       />
 
       <input
@@ -168,7 +180,7 @@ const renderFlags = computed(() => ({
         class="quest-editor-icon"
         :class="{ muted: !isFocus }"
         title="Set Focus"
-        @click.stop="emit('setFocus')"
+        @click.stop="setFocus"
       >
         <ExclamationCircleIcon />
       </button>
@@ -200,6 +212,7 @@ const renderFlags = computed(() => ({
         <ChecklistEditor
           :key="checklistGeneration"
           :items="checklistItems"
+          :disabled="!store.ready"
           :mode="renderFlags.checklistEditable ? ChecklistMode.Active : ChecklistMode.Readonly"
           @change="updateChecklist"
         />
@@ -225,7 +238,7 @@ const renderFlags = computed(() => ({
         data-testid="quest-reminder"
         class="quest-editor-date"
         title="Reminder"
-        @click.stop="emit('openReminder')"
+        @click.stop="openReminder"
       >
         <ClockIcon />
         <span>{{ reminderText || "Date" }}</span>
@@ -240,24 +253,28 @@ const renderFlags = computed(() => ({
             kind="energy"
             :model-value="quest.energy"
             test-id="quest-editor-energy"
-            @update:model-value="emit('update', { energy: $event as Energy })"
+            :disabled="!store.ready"
+            @update:model-value="updateEnergy"
           />
           <QuestMetadataButton
             kind="priority"
             :model-value="quest.priority"
             test-id="quest-editor-priority"
-            @update:model-value="emit('update', { priority: $event as Priority })"
+            :disabled="!store.ready"
+            @update:model-value="updatePriority"
           />
         </template>
         <button type="button" class="btn btn-ghost btn-xs" @click="openHistory">History</button>
-        <ActionsBtn title="More" @click.stop="emit('more', $event)" />
+        <ActionsBtn title="More" :disabled="!store.ready" @click.stop="openMore" />
       </div>
     </div>
-  </div>
+  </fieldset>
 </template>
 
 <style scoped>
 .quest-editor {
+  min-width: 0;
+  margin: 0;
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
