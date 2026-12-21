@@ -12,10 +12,15 @@ preserves local data ownership.
 
 ## Data ownership
 
-- Loro owns shared space metadata, quests and occurrence marks. SQLite owns
+- Loro owns shared space metadata, quests and occurrence marks. Each quest
+  has its own `LoroDoc`, which also holds its occurrence marks. Space documents
+  hold space metadata and references to quests, not quest content. SQLite owns
   device data: space membership and order, reminders, snoozes, Focus history,
   settings, pairs, channels and mappings. SpaceSync shares only document data.
   A backup can carry selected device data, as defined in "Backups" below.
+- The previous quest format and its native history need not remain compatible.
+  Follow [No legacy in alpha](../development.md#no-legacy-in-alpha).
+  A format change does not permit automatic deletion of stored files.
 - Repositories own operations that change both stores. Document edits become
   durable before the device rows change in one SQLite transaction.
 - Reads keep device rows when the loaded documents do not contain their quest.
@@ -89,16 +94,17 @@ Settings owns the space-management UI. Pair mappings are described in
 
 ## Moves, copies, and local space deletion
 
-A move to another space creates a new quest id in the destination. Its
-occurrence marks use that new id. The source keeps a deletion record with a
-reference to the destination. This record prevents an older copy or backup
-from restoring the moved-away identity. Recently deleted does not show it.
+A move to another space changes the quest membership. It keeps the quest id,
+its `LoroDoc`, and its occurrence keys. A move does not copy quest content
+into a different space document or create a new quest id.
 
-Each device remaps its own reminders and Focus history when the complete move
-destination is available. If the destination is missing, keep the old local
-rows. Move chains must reach a destination without returning to an earlier id.
-Cancel old notifications before scheduling the destination's eligible reminders.
-A move is not a transaction across documents or across Loro and SQLite.
+Reminders and Focus history keep the same quest id after a move. Cancel old
+notifications before scheduling the destination's eligible reminders. A move
+is not a transaction across documents or across Loro and SQLite.
+
+After a move, send future quest content only to peers allowed to read the
+destination. A source-space reference does not grant access to that content.
+Previously received data remains on the receiving device.
 
 For a list, select one stored copy per quest id in the requested spaces before
 applying the other read filters. An empty space filter means all local spaces.
