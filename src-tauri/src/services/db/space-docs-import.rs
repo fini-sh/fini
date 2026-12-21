@@ -14,6 +14,7 @@ use diesel::migration::{
     Migration, MigrationMetadata, MigrationName, MigrationSource, MigrationVersion,
 };
 use diesel::prelude::*;
+use diesel::sql_types::{Bool, Nullable, Text};
 use diesel::sqlite::Sqlite;
 use diesel_migrations::MigrationHarness;
 use loro::{ExportMode, LoroDoc, LoroMap, LoroText, LoroValue};
@@ -26,8 +27,9 @@ thread_local! {
 
 use super::{DbPool, WriteTransaction, MIGRATIONS};
 use crate::models::{Quest, QuestOccurrence, Space};
+use crate::repositories::db_data_source::QUEST_MOVE_SETTING;
 use crate::repositories::{LoroSpaceDocDataSource, SpaceDocDataSource};
-use crate::schema::{quest_occurrences, quests, spaces};
+use crate::schema::{quest_occurrences, quests, settings, spaces};
 use crate::services::backup::Archive;
 
 pub struct Migrations {
@@ -692,6 +694,7 @@ impl<'a> QuestDocsImport<'a> {
     pub(super) fn write(&self, conn: &mut SqliteConnection) -> Result<(), String> {
         let record = conn.write_transaction(|conn| {
             super::ensure_database_schema_is_supported(conn)?;
+            Self::import_quest_moves(conn)?;
             let pending = conn
                 .pending_migrations(Migrations::new(self.db_path))
                 .map_err(|error| error.to_string())?;
@@ -736,6 +739,65 @@ impl<'a> QuestDocsImport<'a> {
                 }
             })?;
         }
+        Ok(())
+    }
+
+    pub(super) fn has_quest_move_table(conn: &mut SqliteConnection) -> Result<bool, String> {
+        diesel::select(diesel::dsl::sql::<Bool>(
+            "EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quest_moves')",
+        ))
+        .get_result(conn)
+        .map_err(|error| error.to_string())
+    }
+
+    fn import_quest_moves(conn: &mut SqliteConnection) -> Result<(), String> {
+        if !Self::has_quest_move_table(conn)? {
+            return Ok(());
+        }
+        if diesel::select(diesel::dsl::sql::<Bool>(
+            "EXISTS (SELECT 1 FROM pragma_foreign_key_check('quest_moves'))",
+        ))
+        .get_result(conn)
+        .map_err(|error| error.to_string())?
+        {
+            return Err("A space for the quest move is missing.".into());
+        }
+        // An earlier build kept moves in a separate table.
+        let value: Option<String> = diesel::select(diesel::dsl::sql::<Nullable<Text>>(
+            "(SELECT json_group_array(json_object(
+                 'quest_id', quest_id,
+                 'source_space_id', source_space_id,
+                 'source_number', source_number,
+                 'destination_space_id', destination_space_id,
+                 'destination_number', destination_number,
+                 'confirmed', json(CASE confirmed WHEN 1 THEN 'true' ELSE 'false' END)
+              ))
+              FROM (SELECT * FROM quest_moves ORDER BY quest_id)
+              HAVING count(*) > 0)",
+        ))
+        .get_result(conn)
+        .map_err(|error| error.to_string())?;
+        if let Some(value) = value {
+            diesel::insert_into(settings::table)
+                .values((
+                    settings::key.eq(QUEST_MOVE_SETTING),
+                    settings::value.eq(&value),
+                ))
+                .execute(conn)
+                .map_err(|error| error.to_string())?;
+            let current: Option<String> = settings::table
+                .find(QUEST_MOVE_SETTING)
+                .select(settings::value)
+                .first(conn)
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if current.as_ref() != Some(&value) {
+                return Err("The quest move data does not match.".into());
+            }
+        }
+        diesel::sql_query("DROP TABLE quest_moves")
+            .execute(conn)
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 

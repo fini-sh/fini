@@ -1,6 +1,8 @@
 use crate::models::*;
 
-#[derive(Clone, PartialEq, Eq)]
+pub(crate) const QUEST_MOVE_SETTING: &str = "quest.moves";
+
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct QuestMove {
     pub quest_id: String,
     pub source_space_id: String,

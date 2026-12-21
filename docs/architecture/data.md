@@ -102,6 +102,13 @@ Reminders and Focus history keep the same quest id after a move. Cancel old
 notifications before scheduling the destination's eligible reminders. A move
 is not a transaction across documents or across Loro and SQLite.
 
+Device settings hold the list of moves that Fini has not completed. When Fini
+records a move, it does not change space membership or give a peer access to
+the quest.
+Fini records approval for a local move before it changes the documents.
+After a restart, Fini completes approved local moves. It changes local
+references and removes the completed move in one SQLite transaction.
+
 After a move, send future quest content only to peers allowed to read the
 destination. A source-space reference does not grant access to that content.
 Previously received data remains on the receiving device.

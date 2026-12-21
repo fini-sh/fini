@@ -1,9 +1,9 @@
-use super::db_data_source::QuestMove;
+use super::db_data_source::{QuestMove, QUEST_MOVE_SETTING};
 use super::{DbDataSource, DbSession, LocalWrite};
 use crate::models::*;
 use crate::schema::{
-    channels, focus_history, notification_snoozes, pair_space_mappings, paired_devices,
-    quest_moves, reminders, settings, spaces,
+    channels, focus_history, notification_snoozes, pair_space_mappings, paired_devices, reminders,
+    settings, spaces,
 };
 use crate::services::db::{DbPool, WriteTransaction};
 use diesel::prelude::*;
@@ -54,33 +54,25 @@ struct DieselSession<'a> {
     writable: bool,
 }
 
+impl DieselSession<'_> {
+    fn write_quest_moves(&mut self, moves: &[QuestMove]) -> Result<(), String> {
+        if moves.is_empty() {
+            diesel::delete(settings::table.find(QUEST_MOVE_SETTING))
+                .execute(self.conn)
+                .map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+        let value = serde_json::to_string(moves).map_err(|error| error.to_string())?;
+        self.write(LocalWrite::Setting(QUEST_MOVE_SETTING.into(), value))
+    }
+}
+
 impl DbSession for DieselSession<'_> {
     fn list_quest_moves(&mut self) -> Result<Vec<QuestMove>, String> {
-        quest_moves::table
-            .order(quest_moves::quest_id.asc())
-            .load::<(String, String, String, String, String, bool)>(self.conn)
-            .map_err(|error| error.to_string())
-            .map(|rows| {
-                rows.into_iter()
-                    .map(
-                        |(
-                            quest_id,
-                            source_space_id,
-                            source_number,
-                            destination_space_id,
-                            destination_number,
-                            confirmed,
-                        )| QuestMove {
-                            quest_id,
-                            source_space_id,
-                            source_number,
-                            destination_space_id,
-                            destination_number,
-                            confirmed,
-                        },
-                    )
-                    .collect()
-            })
+        match self.find_setting(QUEST_MOVE_SETTING)? {
+            Some(value) => serde_json::from_str(&value).map_err(|error| error.to_string()),
+            None => Ok(Vec::new()),
+        }
     }
 
     fn list_spaces(&mut self) -> Result<Vec<Space>, String> {
@@ -159,51 +151,39 @@ impl DbSession for DieselSession<'_> {
             return Err("a local write requires a write transaction".to_string());
         }
         match value {
-            LocalWrite::RecordQuestMove(row) => diesel::insert_into(quest_moves::table)
-                .values((
-                    quest_moves::quest_id.eq(row.quest_id),
-                    quest_moves::source_space_id.eq(row.source_space_id),
-                    quest_moves::source_number.eq(row.source_number),
-                    quest_moves::destination_space_id.eq(row.destination_space_id),
-                    quest_moves::destination_number.eq(row.destination_number),
-                ))
-                .execute(self.conn),
+            LocalWrite::RecordQuestMove(row) => {
+                let mut moves = self.list_quest_moves()?;
+                if row.confirmed
+                    || row.source_space_id == row.destination_space_id
+                    || row.source_number == row.destination_number
+                    || moves.iter().any(|item| {
+                        item.quest_id == row.quest_id
+                            || item.destination_number == row.destination_number
+                    })
+                {
+                    return Err("The quest move has invalid data.".into());
+                }
+                moves.push(row);
+                moves.sort_unstable_by(|a, b| a.quest_id.cmp(&b.quest_id));
+                return self.write_quest_moves(&moves);
+            }
             LocalWrite::UpdateQuestMove(row) => {
-                let count = diesel::update(
-                    quest_moves::table
-                        .find(row.quest_id)
-                        .filter(quest_moves::source_space_id.eq(row.source_space_id))
-                        .filter(quest_moves::source_number.eq(row.source_number))
-                        .filter(quest_moves::destination_space_id.eq(row.destination_space_id))
-                        .filter(quest_moves::destination_number.eq(row.destination_number))
-                        .filter(quest_moves::confirmed.eq(false)),
-                )
-                .set(quest_moves::confirmed.eq(true))
-                .execute(self.conn)
-                .map_err(|error| error.to_string())?;
-                return if count == 1 {
-                    Ok(())
-                } else {
-                    Err("The quest move does not match.".into())
-                };
+                let mut moves = self.list_quest_moves()?;
+                let item = moves
+                    .iter_mut()
+                    .find(|item| !item.confirmed && **item == row)
+                    .ok_or("The quest move does not match.")?;
+                item.confirmed = true;
+                return self.write_quest_moves(&moves);
             }
             LocalWrite::RemoveQuestMove(row) => {
-                let count = diesel::delete(
-                    quest_moves::table
-                        .find(row.quest_id)
-                        .filter(quest_moves::source_space_id.eq(row.source_space_id))
-                        .filter(quest_moves::source_number.eq(row.source_number))
-                        .filter(quest_moves::destination_space_id.eq(row.destination_space_id))
-                        .filter(quest_moves::destination_number.eq(row.destination_number))
-                        .filter(quest_moves::confirmed.eq(true)),
-                )
-                .execute(self.conn)
-                .map_err(|error| error.to_string())?;
-                return if count == 1 {
-                    Ok(())
-                } else {
-                    Err("The quest move does not match.".into())
-                };
+                let mut moves = self.list_quest_moves()?;
+                let index = moves
+                    .iter()
+                    .position(|item| item.confirmed && *item == row)
+                    .ok_or("The quest move does not match.")?;
+                moves.remove(index);
+                return self.write_quest_moves(&moves);
             }
             LocalWrite::Space(row) => {
                 let values = (
@@ -224,6 +204,13 @@ impl DbSession for DieselSession<'_> {
                     .execute(self.conn)
             }
             LocalWrite::DeleteSpace(id) => {
+                if self
+                    .list_quest_moves()?
+                    .iter()
+                    .any(|item| item.source_space_id == id || item.destination_space_id == id)
+                {
+                    return Err("The quest move prevents this operation.".into());
+                }
                 diesel::delete(spaces::table.find(id)).execute(self.conn)
             }
             LocalWrite::Reminder(row) => {

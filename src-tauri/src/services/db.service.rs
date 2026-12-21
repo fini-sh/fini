@@ -55,7 +55,7 @@ impl DbPool {
         let pending = conn
             .pending_migrations(Migrations::new(path))
             .map_err(|err| err.to_string())?;
-        if !pending.is_empty() {
+        if !pending.is_empty() || QuestDocsImport::has_quest_move_table(&mut conn)? {
             return Err(
                 "database needs startup migrations; open Fini normally before a read-only report"
                     .into(),
