@@ -278,7 +278,10 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
             return Err("quest document contents are incomplete".into());
         }
         if doc.oplog_vv() != before {
-            self.publish(id, bytes)?;
+            let bytes = doc
+                .export(ExportMode::updates(&before))
+                .map_err(|e| e.to_string())?;
+            self.publish(id, &bytes)?;
         }
         Ok(())
     }

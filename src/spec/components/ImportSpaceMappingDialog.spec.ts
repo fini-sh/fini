@@ -1,4 +1,5 @@
 import { mount } from "@vue/test-utils";
+import MapToExistingDialog from "../../components/MapToExistingDialog.vue";
 import ImportSpaceMappingDialog from "../../components/settings/ImportSpaceMappingDialog.vue";
 
 jest.mock("../../stores/space", () => ({
@@ -66,5 +67,22 @@ describe("ImportSpaceMappingDialog", () => {
 
     await wrapper.findAll("button").find((b) => b.text() === "Create")!.trigger("click");
     expect(wrapper.emitted("resolve")?.[0]).toEqual([{ mode: "create_new" }]);
+  });
+
+  it("maps a backup space to the selected local space", async () => {
+    const wrapper = mount(ImportSpaceMappingDialog, {
+      props: { incoming, localSpaces, index: 0, total: 1 },
+      global: { stubs: { Teleport: true } },
+    });
+
+    await wrapper.findAll("button").find((button) => button.text() === "Map to existing")!.trigger("click");
+    const picker = wrapper.getComponent(MapToExistingDialog);
+    expect(picker.text()).toContain(incoming.backup_space_name);
+    await picker.get('[role="option"]').trigger("click");
+    const button = picker.findAll("button").find((button) => button.text().startsWith("Map"))!;
+    expect(button.attributes("disabled")).toBeUndefined();
+    await button.trigger("click");
+    expect(picker.emitted("confirm")?.[0]).toEqual([localSpaces[0].id]);
+    expect(wrapper.emitted("resolve")?.[0]).toEqual([{ mode: "use_existing", local_space_id: localSpaces[0].id }]);
   });
 });
