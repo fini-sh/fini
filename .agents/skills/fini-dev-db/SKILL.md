@@ -12,6 +12,20 @@ to `dev`; follow that process first.
 The rules are in `docs/db.md`: "Rules" for database access, and "Schema
 migrations" for the migration contract, the boundaries and the tests.
 
+## Writes that must take effect together
+
+Use one transaction in the store that owns all writes that must take effect
+as one operation. Identify that store before you implement the operation.
+A SQLite transaction does not roll back writes to Loro files.
+
+If more than one store owns those writes, tell the project owner where the
+transaction ends. Obtain approval for the storage design before you add a
+queue, a saved request, or a start-time repair. If a user action cannot
+complete, return an error without changing its data or saving a request for
+later. For quest moves, do not add a pending state.
+
+## Schema migrations
+
 1. Read `docs/db.md`, "Schema migrations".
 2. Define the final schema first, then implement it with direct SQLite
    mutations. If a required change cannot be made with direct SQLite
