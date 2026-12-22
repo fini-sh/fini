@@ -18,6 +18,7 @@ use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sql_types::{Double, Text};
 use diesel::sqlite::SqliteConnection;
+use loro::{Container, LoroDoc, LoroMap, LoroValue, ValueOrContainer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -36,7 +37,7 @@ const MANIFEST_NAME: &str = "manifest.json";
 const BACKUP_DB_NAME: &str = "fini-backup.sqlite";
 const SNAPSHOT_NAME: &str = "snapshot.bin";
 const BACKUP_FORMAT: &str = "fini-backup";
-const BACKUP_VERSION: u32 = 4;
+const BACKUP_VERSION: u32 = 5;
 const BUILTIN_SPACE_IDS: [&str; 3] = ["1", "2", "3"];
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -408,6 +409,7 @@ pub fn compare_import(
     mappings: &[BackupSpaceMappingInput],
 ) -> Result<BackupImportPreflight, String> {
     let archive = open_zip(path)?;
+    let selected = archive.selected_quests();
     let local = spaces.list()?;
     let map = space_map(&local, &archive.spaces, mappings)?;
     let required = archive
@@ -419,7 +421,7 @@ pub fn compare_import(
             backup_space_name: space.name.clone(),
         })
         .collect();
-    let conflicts = list_conflicts(quests, &archive, &map)?;
+    let conflicts = list_conflicts(quests, &archive, &selected, &map)?;
     Ok(BackupImportPreflight {
         manifest: archive.manifest,
         required_space_mappings: required,
@@ -471,6 +473,7 @@ pub(crate) fn import_backup_data(
     resolutions: &[BackupConflictResolutionInput],
 ) -> Result<(BackupImportResult, Vec<String>, Vec<NotificationSnooze>), String> {
     let archive = open_zip(path)?;
+    let selected = archive.selected_quests();
     let local_spaces = spaces.list()?;
     let map = space_map(&local_spaces, &archive.spaces, mappings)?;
     if archive
@@ -480,7 +483,7 @@ pub(crate) fn import_backup_data(
     {
         return Err("resolve all backup space mappings before import".to_string());
     }
-    let conflicts = list_conflicts(quests, &archive, &map)?;
+    let conflicts = list_conflicts(quests, &archive, &selected, &map)?;
     let mut choices = HashMap::new();
     for choice in resolutions {
         if !matches!(choice.resolution.as_str(), "local" | "backup") {
@@ -506,23 +509,22 @@ pub(crate) fn import_backup_data(
             .get(&(kind, id))
             .is_some_and(|choice| *choice == "local")
     };
-    let selected = Archive::selected_quests(&archive.quests);
     let mut skipped_moved_ids = HashSet::new();
-    // Reject moved-id restoration before creating spaces or writing archive values.
     for source in &selected {
         let Some(local) = quests.find_stored_record(&source.id)? else {
             continue;
         };
-        if local.moved_to.is_none() {
-            continue;
-        }
         if keep_local("quest", &source.id) {
-            skipped_moved_ids.insert(source.id.clone());
-        } else if source.moved_to.is_none() {
+            if local.moved_to.is_some() {
+                skipped_moved_ids.insert(source.id.clone());
+            }
+        } else if local.moved_to.is_some() && source.moved_to.is_none() {
             return Err(format!(
                 "cannot restore moved quest {} from a backup; keep the local quest to skip it",
                 source.id
             ));
+        } else if local.space_id != map[&source.space_id] {
+            return Err("The backup cannot move a quest to a different space.".into());
         }
     }
     for source in &archive.spaces {
@@ -541,23 +543,26 @@ pub(crate) fn import_backup_data(
         let mut quest = source.clone();
         quest.space_id = map[&quest.space_id].clone();
         quests.import_quest(&quest)?;
-        imported_ids.insert(quest.id.clone());
+        if quest.moved_to.is_none() {
+            imported_ids.insert(quest.id);
+        }
     }
     let mut imported_marks = 0;
     for (space_id, mark) in &archive.marks {
-        if !selected
+        let Some(source) = selected
             .iter()
-            .any(|quest| quest.id == mark.quest_id && &quest.space_id == space_id)
-            || skipped_moved_ids.contains(&mark.quest_id)
+            .find(|quest| quest.id == mark.quest_id && &quest.space_id == space_id)
+        else {
+            continue;
+        };
+        if skipped_moved_ids.contains(&mark.quest_id)
+            || (source.moved_to.is_some() && keep_local("quest", &mark.quest_id))
             || keep_local("quest_occurrence", &mark.sync_id())
         {
             continue;
         }
         quests.import_occurrence(mark)?;
-        if selected
-            .iter()
-            .any(|quest| quest.id == mark.quest_id && quest.moved_to.is_none())
-        {
+        if source.moved_to.is_none() {
             imported_marks += 1;
         }
     }
@@ -614,10 +619,7 @@ pub(crate) fn import_backup_data(
         BackupImportResult {
             imported: true,
             spaces: archive.spaces.len(),
-            quests: selected
-                .iter()
-                .filter(|quest| imported_ids.contains(&quest.id) && quest.moved_to.is_none())
-                .count(),
+            quests: imported_ids.len(),
             quest_occurrences: imported_marks,
         },
         reminder_quest_ids,
@@ -674,7 +676,7 @@ impl Drop for ArchiveFolder {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-struct Archive {
+pub(super) struct Archive {
     _folder: ArchiveFolder,
     manifest: BackupManifest,
     spaces: Vec<Space>,
@@ -685,9 +687,136 @@ struct Archive {
     local_snoozes: Vec<NotificationSnooze>,
 }
 impl Archive {
-    fn selected_quests(quests: &[Quest]) -> Vec<Quest> {
+    fn import_space_snapshot(
+        space_id: &str,
+        bytes: &[u8],
+    ) -> Result<(Space, Vec<Quest>, Vec<QuestOccurrence>), String> {
+        let doc = LoroDoc::new();
+        doc.import(bytes).map_err(|error| error.to_string())?;
+        Self::read_space_doc(space_id, &doc)
+    }
+
+    pub(super) fn read_space_doc(
+        space_id: &str,
+        doc: &LoroDoc,
+    ) -> Result<(Space, Vec<Quest>, Vec<QuestOccurrence>), String> {
+        if doc.is_shallow()
+            || doc
+                .export_pending_updates()
+                .map_err(|error| error.to_string())?
+                .is_some()
+        {
+            return Err("archive snapshot is incomplete".into());
+        }
+        let meta = doc.get_map("meta");
+        if meta.get("format").is_some() {
+            return Err("unsupported backup format or version".into());
+        }
+        let space = Space {
+            id: space_id.into(),
+            name: Self::text(&meta, "name")?,
+            item_order: 0,
+            created_at: Self::text(&meta, "created_at")?,
+        };
+        let mut quests = Vec::new();
+        doc.get_map("quests").for_each(|id, value| {
+            quests.push(Self::map(value).and_then(|map| Self::quest(&map, space_id, id)));
+        });
+        let mut marks = Vec::new();
+        doc.get_map("occurrences").for_each(|id, value| {
+            marks.push(Self::map(value).and_then(|map| Self::occurrence(&map, id)));
+        });
+        Ok((
+            space,
+            quests.into_iter().collect::<Result<_, _>>()?,
+            marks.into_iter().collect::<Result<_, _>>()?,
+        ))
+    }
+
+    fn map(value: ValueOrContainer) -> Result<LoroMap, String> {
+        match value {
+            ValueOrContainer::Container(Container::Map(map)) => Ok(map),
+            _ => Err("expected a Loro map".into()),
+        }
+    }
+
+    fn optional_text(map: &LoroMap, key: &str) -> Result<Option<String>, String> {
+        match map.get(key) {
+            None | Some(ValueOrContainer::Value(LoroValue::Null)) => Ok(None),
+            Some(ValueOrContainer::Value(LoroValue::String(value))) => Ok(Some(value.to_string())),
+            Some(ValueOrContainer::Container(Container::Text(text))) => Ok(Some(text.to_string())),
+            _ => Err(format!("expected text or null: {key}")),
+        }
+    }
+
+    fn text(map: &LoroMap, key: &str) -> Result<String, String> {
+        Self::optional_text(map, key)?.ok_or_else(|| format!("missing text: {key}"))
+    }
+
+    fn quest(map: &LoroMap, space_id: &str, id: &str) -> Result<Quest, String> {
+        let description = Self::optional_text(map, "description")?;
+        let deleted_at = Self::optional_text(map, "deleted_at")?;
+        let moved_to = Self::optional_text(map, "moved_to")?;
+        if moved_to
+            .as_ref()
+            .is_some_and(|target| target.is_empty() || target == id)
+            || (moved_to.is_some() && deleted_at.is_none())
+        {
+            return Err("invalid moved quest deletion record".into());
+        }
+        Ok(Quest {
+            id: id.into(),
+            space_id: space_id.into(),
+            title: Self::text(map, "title")?,
+            is_checklist: !crate::models::checklist::parse(
+                description.as_deref().unwrap_or_default(),
+            )
+            .is_empty(),
+            description,
+            status: Self::text(map, "status")?,
+            energy: parse_energy_name(&Self::text(map, "energy")?).ok_or("invalid quest energy")?,
+            priority: parse_priority_name(&Self::text(map, "priority")?)
+                .ok_or("invalid quest priority")?,
+            due: Self::optional_text(map, "due")?,
+            due_time: Self::optional_text(map, "due_time")?,
+            repeat_rule: Self::optional_text(map, "repeat_rule")?,
+            completed_at: Self::optional_text(map, "completed_at")?,
+            order_rank: Self::text(map, "order_rank")?,
+            focus_enter_count: 0,
+            created_at: Self::text(map, "created_at")?,
+            updated_at: Self::text(map, "updated_at")?,
+            deleted_at,
+            moved_to,
+        })
+    }
+
+    fn occurrence(map: &LoroMap, key: &str) -> Result<QuestOccurrence, String> {
+        let (quest_id, period_key) = key
+            .rsplit_once('/')
+            .filter(|(quest_id, period_key)| !quest_id.is_empty() && !period_key.is_empty())
+            .ok_or("invalid occurrence key")?;
+        Ok(QuestOccurrence {
+            quest_id: quest_id.into(),
+            period_key: period_key.into(),
+            status: Self::optional_text(map, "status")?,
+            closed_at: Self::optional_text(map, "closed_at")?,
+            title: Self::optional_text(map, "title")?,
+            description: Self::optional_text(map, "description")?,
+            energy: Self::optional_text(map, "energy")?
+                .map(|value| parse_energy_name(&value).ok_or("invalid occurrence energy"))
+                .transpose()?,
+            priority: Self::optional_text(map, "priority")?
+                .map(|value| parse_priority_name(&value).ok_or("invalid occurrence priority"))
+                .transpose()?,
+            due_time: Self::optional_text(map, "due_time")?,
+            created_at: Self::text(map, "created_at")?,
+            updated_at: Self::text(map, "updated_at")?,
+        })
+    }
+
+    fn selected_quests(&self) -> Vec<Quest> {
         let mut selected = BTreeMap::<String, Quest>::new();
-        for quest in quests {
+        for quest in &self.quests {
             if selected.get(&quest.id).is_none_or(|old| {
                 (
                     quest.moved_to.is_none(),
@@ -734,7 +863,7 @@ fn open_zip(path: &Path) -> Result<Archive, String> {
     };
     validate_manifest(&manifest)?;
     let mut expected = HashSet::from([MANIFEST_NAME.to_string(), BACKUP_DB_NAME.to_string()]);
-    if manifest.version == BACKUP_VERSION {
+    if matches!(manifest.version, 4 | BACKUP_VERSION) {
         for space in &manifest.spaces {
             expected.insert(format!("spaces/{}/{SNAPSHOT_NAME}", space.id));
         }
@@ -778,7 +907,9 @@ fn open_zip(path: &Path) -> Result<Archive, String> {
             archive.marks.push((space, mark));
         }
     } else {
-        let decoder = LoroSpaceDocDataSource::new(&archive._folder.0)?;
+        let decoder = (archive.manifest.version == BACKUP_VERSION)
+            .then(|| LoroSpaceDocDataSource::new(&archive._folder.0))
+            .transpose()?;
         let rows = spaces::table
             .select(Space::as_select())
             .load::<Space>(&mut conn)
@@ -790,13 +921,29 @@ fn open_zip(path: &Path) -> Result<Archive, String> {
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)
                 .map_err(|error| error.to_string())?;
-            let (mut space, quests, marks) = decoder.import_snapshot(&declared.id, &bytes)?;
+            let (mut space, quests, marks) = match &decoder {
+                Some(decoder) => decoder.import_snapshot(&declared.id, &bytes),
+                None => Archive::import_space_snapshot(&declared.id, &bytes),
+            }?;
             let row = rows
                 .iter()
                 .find(|row| row.id == declared.id)
                 .ok_or("archive local space row is missing")?;
             if space.name != declared.name {
                 return Err("archive space name does not match manifest".to_string());
+            }
+            if row.name != space.name || row.created_at != space.created_at {
+                return Err("archive local space row does not match snapshot".into());
+            }
+            let quest_ids = quests.iter().map(|quest| &quest.id).collect::<HashSet<_>>();
+            let mut mark_ids = HashSet::new();
+            if marks.iter().any(|mark| {
+                !quest_ids.contains(&mark.quest_id)
+                    || !mark_ids.insert((&mark.quest_id, &mark.period_key))
+            }) {
+                return Err(
+                    "archive has an occurrence without a quest or a duplicate occurrence".into(),
+                );
             }
             space.item_order = row.item_order;
             archive.spaces.push(space);
@@ -871,14 +1018,13 @@ fn open_zip(path: &Path) -> Result<Archive, String> {
 }
 
 fn validate_manifest(manifest: &BackupManifest) -> Result<(), String> {
-    if manifest.format != BACKUP_FORMAT || !matches!(manifest.version, 3 | BACKUP_VERSION) {
+    if manifest.format != BACKUP_FORMAT || !matches!(manifest.version, 3 | 4 | BACKUP_VERSION) {
         return Err("unsupported backup format or version".to_string());
     }
     let mut ids = HashSet::new();
     for space in &manifest.spaces {
         let mut parts = Path::new(&space.id).components();
-        if space.id.is_empty()
-            || space.id.contains('\\')
+        if space.id.contains(['/', '\\', '\0'])
             || !matches!(parts.next(), Some(Component::Normal(_)))
             || parts.next().is_some()
             || !ids.insert(&space.id)
@@ -981,11 +1127,11 @@ fn space_map(
 fn list_conflicts(
     quests: &QuestRepository,
     archive: &Archive,
+    selected: &[Quest],
     map: &HashMap<String, String>,
 ) -> Result<Vec<BackupConflict>, String> {
     let mut result = Vec::new();
-    let selected = Archive::selected_quests(&archive.quests);
-    for source in &selected {
+    for source in selected {
         let Some(destination) = map.get(&source.space_id) else {
             continue;
         };
@@ -1009,14 +1155,21 @@ fn list_conflicts(
         }
     }
     for (space, backup) in &archive.marks {
-        if !selected
+        let Some(source) = selected
             .iter()
-            .any(|quest| quest.id == backup.quest_id && &quest.space_id == space)
-            || !map.contains_key(space)
-        {
+            .find(|quest| quest.id == backup.quest_id && &quest.space_id == space)
+        else {
+            continue;
+        };
+        if !map.contains_key(space) {
             continue;
         }
-        if let Some(local) = quests.find_occurrence(&backup.quest_id, &backup.period_key)? {
+        let local = if source.moved_to.is_some() {
+            quests.find_archive_occurrence(&backup.quest_id, &backup.period_key)?
+        } else {
+            quests.find_occurrence(&backup.quest_id, &backup.period_key)?
+        };
+        if let Some(local) = local {
             if local != *backup {
                 result.push(BackupConflict {
                     entity_type: "quest_occurrence".to_string(),

@@ -1,5 +1,6 @@
 //! Version 32 reads the historical SQL rows and writes full Loro snapshots.
 //! Keep these writes fixed. They do not use the current storage adapter.
+//! Version 33 reads those space files and writes quest documents.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
@@ -13,7 +14,9 @@ use diesel::migration::{
     Migration, MigrationMetadata, MigrationName, MigrationSource, MigrationVersion,
 };
 use diesel::prelude::*;
+use diesel::sql_types::{Bool, Nullable, Text};
 use diesel::sqlite::Sqlite;
+use diesel_migrations::MigrationHarness;
 use loro::{ExportMode, LoroDoc, LoroMap, LoroText, LoroValue};
 use sha2::{Digest, Sha256};
 
@@ -22,13 +25,17 @@ thread_local! {
     pub(super) static REJECT_HISTORICAL_MIGRATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-use super::MIGRATIONS;
+use super::{DbPool, WriteTransaction, MIGRATIONS};
 use crate::models::{Quest, QuestOccurrence, Space};
-use crate::schema::{quest_occurrences, quests, spaces};
+use crate::repositories::db_data_source::QUEST_MOVE_SETTING;
+use crate::repositories::{LoroSpaceDocDataSource, SpaceDocDataSource};
+use crate::schema::{quest_occurrences, quests, settings, spaces};
+use crate::services::backup::Archive;
 
 pub struct Migrations {
     data_dir: PathBuf,
     reuse_space_docs: bool,
+    through_space_docs: bool,
 }
 
 impl Migrations {
@@ -40,11 +47,17 @@ impl Migrations {
         Self {
             data_dir: parent.into(),
             reuse_space_docs: false,
+            through_space_docs: false,
         }
     }
 
     pub(super) fn reuse_space_docs(mut self) -> Self {
         self.reuse_space_docs = true;
+        self
+    }
+
+    pub(super) fn through_space_docs(mut self) -> Self {
+        self.through_space_docs = true;
         self
     }
 }
@@ -54,6 +67,10 @@ impl MigrationSource<Sqlite> for Migrations {
         let embedded = <_ as MigrationSource<Sqlite>>::migrations(&MIGRATIONS)?;
         let mut migrations: Vec<Box<dyn Migration<Sqlite>>> = embedded
             .into_iter()
+            .filter(|migration| {
+                !self.through_space_docs
+                    || migration.name().version().to_string().as_str() <= "00000000000032"
+            })
             .map(|migration| {
                 if migration.name().version().to_string() == "00000000000028" {
                     Box::new(SqlMigration { migration }) as Box<dyn Migration<Sqlite>>
@@ -368,6 +385,15 @@ impl SpaceDocsImport {
 
     fn import(&self, conn: &mut SqliteConnection) -> Result<(), String> {
         let (spaces, quests, days) = Self::source_rows(conn)?;
+        let space_ids: BTreeSet<_> = spaces.iter().map(|row| &row.id).collect();
+        let quest_ids: BTreeSet<_> = quests.iter().map(|row| &row.id).collect();
+        if quests.iter().any(|row| !space_ids.contains(&row.space_id))
+            || days.iter().any(|row| !quest_ids.contains(&row.quest_id))
+        {
+            return Err(
+                "A quest or occurrence has no space. Fini did not write the space files.".into(),
+            );
+        }
         for space in &spaces {
             let mut parts = Path::new(&space.id).components();
             if space.id.is_empty()
@@ -627,4 +653,449 @@ pub fn list_old_occurrences(conn: &mut SqliteConnection) -> Result<Vec<QuestOccu
                 .collect()
         })
         .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QuestDocsRecord {
+    migration: u32,
+    db_path: PathBuf,
+    pub(super) folder: String,
+    source_sha256: String,
+    old_spaces_sha256: String,
+    spaces_sha256: String,
+    quests_sha256: String,
+}
+
+pub(super) struct QuestDocsImport<'a> {
+    db_path: &'a Path,
+    data_dir: &'a Path,
+}
+
+impl<'a> QuestDocsImport<'a> {
+    const VERSION: &'static str = "00000000000033";
+    const FOLDER: &'static str = ".fini-migration-33-";
+
+    pub(super) fn new(db_path: &'a Path) -> Self {
+        let data_dir = db_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        Self { db_path, data_dir }
+    }
+
+    pub(super) fn make_sure_quest_files_are_absent(&self) -> Result<(), String> {
+        if Self::folder_exists(&self.data_dir.join("quests"))? || self.read_record()?.is_some() {
+            return Err("The quest folder or migration 33 record exists before migration 32. Fini did not change the files.".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_version_33_space_docs(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<bool, String> {
+        let source = LoroSpaceDocDataSource::new(self.data_dir)?;
+        let mut format = None;
+        for row in list_old_spaces(conn)? {
+            let doc = Self::read_doc(&self.data_dir.join("spaces").join(&row.id))?;
+            let new = doc.get_map("meta").get("format").is_some();
+            if format.replace(new).is_some_and(|old| old != new) {
+                return Err(
+                    "The space doc formats do not agree. Fini did not change the files.".into(),
+                );
+            }
+            if new {
+                source.space(&row.id)?;
+            }
+        }
+        Ok(format == Some(true))
+    }
+
+    pub(super) fn write(&self, conn: &mut SqliteConnection) -> Result<(), String> {
+        let record = conn.write_transaction(|conn| {
+            super::ensure_database_schema_is_supported(conn)?;
+            Self::import_quest_moves(conn)?;
+            let pending = conn
+                .pending_migrations(Migrations::new(self.db_path))
+                .map_err(|error| error.to_string())?;
+            let mut record = self.read_record()?;
+            if pending.is_empty() {
+                return Ok(record);
+            }
+            let before = DbPool::foreign_key_violations(conn)?;
+            if pending
+                .iter()
+                .any(|item| item.name().version().to_string() == Self::VERSION)
+            {
+                let files = match record.take() {
+                    Some(files) => files,
+                    None => self.write_record(conn)?,
+                };
+                self.write_files(conn, &files)?;
+                record = Some(files);
+            }
+            conn.run_migrations(&pending)
+                .map_err(|error| error.to_string())?;
+            DbPool::compare_foreign_keys(conn, &before)?;
+            Ok(record)
+        })?;
+        if let Some(record) = record {
+            conn.write_transaction(|conn| {
+                if !conn
+                    .applied_migrations()
+                    .map_err(|error| error.to_string())?
+                    .iter()
+                    .any(|version| version.to_string() == Self::VERSION)
+                {
+                    return Err("Migration 33 is not complete.".into());
+                }
+                match self.read_record()? {
+                    None => Ok(()),
+                    Some(current) if current == record => {
+                        fs::remove_file(self.record_path()).map_err(|error| error.to_string())?;
+                        SpaceDocsImport::sync_directory(self.data_dir)
+                    }
+                    Some(_) => Err("The migration record changed.".into()),
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_quest_move_table(conn: &mut SqliteConnection) -> Result<bool, String> {
+        diesel::select(diesel::dsl::sql::<Bool>(
+            "EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quest_moves')",
+        ))
+        .get_result(conn)
+        .map_err(|error| error.to_string())
+    }
+
+    fn import_quest_moves(conn: &mut SqliteConnection) -> Result<(), String> {
+        if !Self::has_quest_move_table(conn)? {
+            return Ok(());
+        }
+        if diesel::select(diesel::dsl::sql::<Bool>(
+            "EXISTS (SELECT 1 FROM pragma_foreign_key_check('quest_moves'))",
+        ))
+        .get_result(conn)
+        .map_err(|error| error.to_string())?
+        {
+            return Err("A space for the quest move is missing.".into());
+        }
+        // An earlier build kept moves in a separate table.
+        let value: Option<String> = diesel::select(diesel::dsl::sql::<Nullable<Text>>(
+            "(SELECT json_group_array(json_object(
+                 'quest_id', quest_id,
+                 'source_space_id', source_space_id,
+                 'source_number', source_number,
+                 'destination_space_id', destination_space_id,
+                 'destination_number', destination_number,
+                 'confirmed', json(CASE confirmed WHEN 1 THEN 'true' ELSE 'false' END)
+              ))
+              FROM (SELECT * FROM quest_moves ORDER BY quest_id)
+              HAVING count(*) > 0)",
+        ))
+        .get_result(conn)
+        .map_err(|error| error.to_string())?;
+        if let Some(value) = value {
+            diesel::insert_into(settings::table)
+                .values((
+                    settings::key.eq(QUEST_MOVE_SETTING),
+                    settings::value.eq(&value),
+                ))
+                .execute(conn)
+                .map_err(|error| error.to_string())?;
+            let current: Option<String> = settings::table
+                .find(QUEST_MOVE_SETTING)
+                .select(settings::value)
+                .first(conn)
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if current.as_ref() != Some(&value) {
+                return Err("The quest move data does not match.".into());
+            }
+        }
+        diesel::sql_query("DROP TABLE quest_moves")
+            .execute(conn)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn record_path(&self) -> PathBuf {
+        self.data_dir.join(".fini-migration-33.json")
+    }
+
+    fn read_record(&self) -> Result<Option<QuestDocsRecord>, String> {
+        let path = self.record_path();
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err("The migration record is not a regular file.".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        }
+        let record: QuestDocsRecord =
+            serde_json::from_slice(&fs::read(path).map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?;
+        if record.migration != 33
+            || record.db_path
+                != self
+                    .db_path
+                    .canonicalize()
+                    .map_err(|error| error.to_string())?
+            || !record
+                .folder
+                .strip_prefix(Self::FOLDER)
+                .is_some_and(|name| {
+                    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+        {
+            return Err("The migration record does not identify this database.".into());
+        }
+        Ok(Some(record))
+    }
+
+    fn folder_exists(path: &Path) -> Result<bool, String> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => Ok(true),
+            Ok(_) => Err(format!("Not a regular folder: {}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn folder_hash(path: &Path) -> Result<String, String> {
+        let files = SpaceDocsImport::file_hashes(path)?;
+        let bytes = serde_json::to_vec(&files).map_err(|error| error.to_string())?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    pub(super) fn write_record(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<QuestDocsRecord, String> {
+        let old_spaces = self.data_dir.join("spaces");
+        if Self::folder_exists(&self.data_dir.join("quests"))? {
+            return Err(
+                "The quest folder exists without a migration record. Fini did not change it."
+                    .into(),
+            );
+        }
+        let old_spaces_sha256 = Self::folder_hash(&old_spaces)?;
+        let source_sha256 = SpaceDocsImport::source_hash(conn)?;
+        let folder = tempfile::Builder::new()
+            .prefix(Self::FOLDER)
+            .tempdir_in(self.data_dir)
+            .map_err(|error| error.to_string())?;
+        Self::write_docs(conn, &old_spaces, folder.path())?;
+        let record = QuestDocsRecord {
+            migration: 33,
+            db_path: self
+                .db_path
+                .canonicalize()
+                .map_err(|error| error.to_string())?,
+            folder: folder
+                .path()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("Invalid migration folder name.")?
+                .to_owned(),
+            source_sha256,
+            old_spaces_sha256,
+            spaces_sha256: Self::folder_hash(&folder.path().join("spaces"))?,
+            quests_sha256: Self::folder_hash(&folder.path().join("quests"))?,
+        };
+        if Self::folder_hash(&old_spaces)? != record.old_spaces_sha256 {
+            return Err("The source space files changed. Fini did not change them.".into());
+        }
+        SpaceDocsImport::sync_directory(folder.path())?;
+        let mut file =
+            tempfile::NamedTempFile::new_in(self.data_dir).map_err(|error| error.to_string())?;
+        serde_json::to_writer(&mut file, &record).map_err(|error| error.to_string())?;
+        file.as_file()
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        let _ = folder.keep();
+        file.persist_noclobber(self.record_path())
+            .map_err(|error| error.to_string())?;
+        SpaceDocsImport::sync_directory(self.data_dir)?;
+        Ok(record)
+    }
+
+    fn write_docs(conn: &mut SqliteConnection, old: &Path, next: &Path) -> Result<(), String> {
+        let rows = list_old_spaces(conn)?;
+        let source = LoroSpaceDocDataSource::new(next)?;
+        let ids: BTreeSet<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        for entry in fs::read_dir(old).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| ids.contains(name))
+            {
+                return Err("A space folder has no SQLite row. Fini did not change it.".into());
+            }
+        }
+        fs::create_dir(next.join("spaces")).map_err(|error| error.to_string())?;
+        fs::create_dir(next.join("quests")).map_err(|error| error.to_string())?;
+        let mut quest_ids = BTreeSet::new();
+        for row in rows {
+            let mut parts = Path::new(&row.id).components();
+            if row.id.contains(['/', '\\', ':', '\0'])
+                || !matches!(parts.next(), Some(Component::Normal(_)))
+                || parts.next().is_some()
+            {
+                return Err("Invalid space ID in SQLite.".into());
+            }
+            let doc = Self::read_doc(&old.join(&row.id))?;
+            let (space, quests, days) = Archive::read_space_doc(&row.id, &doc)?;
+            source.create_space(&space)?;
+            for quest in quests {
+                if !quest_ids.insert(quest.id.clone()) {
+                    return Err(format!("More than one space contains quest {}. Fini did not change the source files.", quest.id));
+                }
+                source.create_quest(&space.id, &quest)?;
+            }
+            for day in days {
+                source.write_occurrence(&space.id, &day)?;
+            }
+        }
+        SpaceDocsImport::sync_directory(&next.join("spaces"))?;
+        SpaceDocsImport::sync_directory(&next.join("quests"))
+    }
+
+    fn read_doc(folder: &Path) -> Result<LoroDoc, String> {
+        let mut blobs = Vec::new();
+        for entry in fs::read_dir(folder).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let kind = entry.file_type().map_err(|error| error.to_string())?;
+            match entry.file_name().to_str() {
+                Some("snapshot.bin") if kind.is_file() => {
+                    blobs.push(fs::read(entry.path()).map_err(|error| error.to_string())?);
+                }
+                Some("updates") if kind.is_dir() => {
+                    for update in fs::read_dir(entry.path()).map_err(|error| error.to_string())? {
+                        let update = update.map_err(|error| error.to_string())?;
+                        if !update
+                            .file_type()
+                            .map_err(|error| error.to_string())?
+                            .is_file()
+                            || update.path().extension().is_none_or(|name| name != "bin")
+                        {
+                            return Err("The space updates folder contains an unknown file.".into());
+                        }
+                        blobs.push(fs::read(update.path()).map_err(|error| error.to_string())?);
+                    }
+                }
+                _ => return Err("The space folder contains an unknown file.".into()),
+            }
+        }
+        let doc = LoroDoc::new();
+        doc.import_batch(&blobs)
+            .map_err(|error| error.to_string())?;
+        match doc.get_value() {
+            LoroValue::Map(maps) if maps.iter().all(|(name, value)| {
+                matches!(name.as_str(), "meta" | "quests" | "occurrences")
+                    && matches!(value, LoroValue::Container(id) if id.container_type() == loro::ContainerType::Map)
+            }) => Ok(doc),
+            _ => Err("The source document contains an unknown map.".into()),
+        }
+    }
+
+    fn write_files(
+        &self,
+        conn: &mut SqliteConnection,
+        record: &QuestDocsRecord,
+    ) -> Result<(), String> {
+        if self.read_record()?.as_ref() != Some(record)
+            || SpaceDocsImport::source_hash(conn)? != record.source_sha256
+        {
+            return Err(
+                "The migration record or source rows changed. Fini did not change the files."
+                    .into(),
+            );
+        }
+        let folder = self.data_dir.join(&record.folder);
+        if !Self::folder_exists(&folder)? {
+            return Err("The migration folder is missing.".into());
+        }
+        let old = folder.join("old-spaces");
+        let spaces = self.data_dir.join("spaces");
+        let quests = self.data_dir.join("quests");
+        let next_spaces = folder.join("spaces");
+        let next_quests = folder.join("quests");
+        let old_moved = Self::folder_exists(&old)?;
+        let spaces_exist = Self::folder_exists(&spaces)?;
+        let quests_exist = Self::folder_exists(&quests)?;
+        let folders_agree = matches!(
+            (old_moved, spaces_exist, quests_exist),
+            (false, true, false) | (true, false, _) | (true, true, true)
+        );
+        if !folders_agree
+            || Self::folder_exists(&next_spaces)? == (old_moved && spaces_exist)
+            || Self::folder_exists(&next_quests)? == quests_exist
+        {
+            return Err(
+                "The migration folders do not agree with the record. Fini did not change them."
+                    .into(),
+            );
+        }
+        for (path, expected) in [
+            (
+                if old_moved { &old } else { &spaces },
+                &record.old_spaces_sha256,
+            ),
+            (
+                if old_moved && spaces_exist {
+                    &spaces
+                } else {
+                    &next_spaces
+                },
+                &record.spaces_sha256,
+            ),
+            (
+                if quests_exist { &quests } else { &next_quests },
+                &record.quests_sha256,
+            ),
+        ] {
+            if &Self::folder_hash(path)? != expected {
+                return Err(format!("The migration files changed: {}", path.display()));
+            }
+        }
+        if !old_moved {
+            Self::move_folder(&spaces, &old)?;
+        }
+        if !quests_exist {
+            Self::move_folder(&next_quests, &quests)?;
+        }
+        if !old_moved || !spaces_exist {
+            Self::move_folder(&next_spaces, &spaces)?;
+        }
+        if Self::folder_hash(&old)? != record.old_spaces_sha256
+            || Self::folder_hash(&spaces)? != record.spaces_sha256
+            || Self::folder_hash(&quests)? != record.quests_sha256
+            || self.read_record()?.as_ref() != Some(record)
+        {
+            return Err(
+                "The migration files changed. Fini did not record migration 33 in SQLite.".into(),
+            );
+        }
+        SpaceDocsImport::sync_directory(&folder)?;
+        SpaceDocsImport::sync_directory(self.data_dir)
+    }
+
+    fn move_folder(source: &Path, destination: &Path) -> Result<(), String> {
+        if Self::folder_exists(destination)? {
+            return Err("A migration destination exists. Fini did not replace it.".into());
+        }
+        fs::rename(source, destination).map_err(|error| error.to_string())?;
+        SpaceDocsImport::sync_directory(
+            source.parent().ok_or("The source has no parent folder.")?,
+        )?;
+        SpaceDocsImport::sync_directory(
+            destination
+                .parent()
+                .ok_or("The destination has no parent folder.")?,
+        )
+    }
 }

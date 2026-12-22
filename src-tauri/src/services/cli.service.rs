@@ -473,7 +473,12 @@ impl CliContext {
         std::fs::create_dir_all(&app_data_dir)
             .map_err(|err| CliError::runtime(format!("cannot create data folder: {err}")))?;
         let pool = DbPool::open(&db_path).map_err(CliError::runtime)?;
-        Self::from_pool(pool, app_data_dir)
+        let context = Self::from_pool(pool, app_data_dir)?;
+        context
+            .quests
+            .complete_quest_moves()
+            .map_err(CliError::runtime)?;
+        Ok(context)
     }
 
     fn read_only() -> CliResult<Self> {

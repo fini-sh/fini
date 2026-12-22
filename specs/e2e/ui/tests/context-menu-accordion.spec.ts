@@ -50,6 +50,7 @@ async function openContextMenuForQuest(
   await tauriPage.waitForSelector('[data-testid="chat-input"]', 30_000);
 
   await fillTextarea(tauriPage, '[data-testid="chat-input"]', title);
+  await tauriPage.waitForSelector('[data-testid="chat-submit"]:not(:disabled)', 10_000);
   await tauriPage.press('[data-testid="chat-input"]', 'Enter');
 
   await tauriPage.waitForSelector('.quest-row-surface', 10_000);

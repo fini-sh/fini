@@ -3,6 +3,8 @@
 The ownership, storage and backup contracts for Fini data. Repository
 composition and SQLite access are in [`db.md`](../db.md). Model and storage
 conversion rules are in [`code-design.md`](code-design.md#objects-own-their-state-and-their-behavior).
+The reasons for separate quest documents are in
+[ADR-0015](../adr/0015-separate-quest-documents.md).
 
 ## Local-first boundary
 
@@ -12,10 +14,15 @@ preserves local data ownership.
 
 ## Data ownership
 
-- Loro owns shared space metadata, quests and occurrence marks. SQLite owns
+- Loro owns shared space metadata, quests and occurrence marks. Each quest
+  has its own `LoroDoc`, which also holds its occurrence marks. Space documents
+  hold space metadata and references to quests, not quest content. SQLite owns
   device data: space membership and order, reminders, snoozes, Focus history,
   settings, pairs, channels and mappings. SpaceSync shares only document data.
   A backup can carry selected device data, as defined in "Backups" below.
+- Upgrade the previous quest format in place. Keep current quest data and
+  references. The previous native edit history does not have to transfer.
+  Keep the source files as described in [Cutover](#cutover).
 - Repositories own operations that change both stores. Document edits become
   durable before the device rows change in one SQLite transaction.
 - Reads keep device rows when the loaded documents do not contain their quest.
@@ -43,6 +50,10 @@ transaction.
       snapshot.bin                full Loro snapshot, with history
       updates/
         <peer-id>-<n>.bin          durable updates
+  quests/
+    <quest-id>/
+      updates/
+        <uuid>.bin                durable quest updates
 ```
 
 The data directory is the parent of the resolved database path, including a
@@ -56,9 +67,11 @@ load when an operation needs them and stay loaded while the app runs. The
 adapter owns the loading state and error of each space. A read of one space
 does not require an unrelated space to load. A failed read remains an error
 until starting again succeeds; it is not an empty document or a deleted space.
-Mergeable quest and occurrence containers let
-independent migrations merge the same identities. Descriptions use child
-`LoroText` containers. Full snapshots keep history; shallow snapshots are deferred.
+[`LoroQuestDocDataSource`](../../src-tauri/src/repositories/loro-quest-doc.data-source.rs)
+reads each quest document when an operation needs it. It holds quest content
+and occurrence marks separately from the space document. Descriptions use
+child `LoroText` containers. Full snapshots keep history; shallow snapshots
+are deferred.
 
 An update becomes visible to other writers through a disk flush and atomic
 rename. A successful write means the update is durable. After a failed write,
@@ -89,16 +102,26 @@ Settings owns the space-management UI. Pair mappings are described in
 
 ## Moves, copies, and local space deletion
 
-A move to another space creates a new quest id in the destination. Its
-occurrence marks use that new id. The source keeps a deletion record with a
-reference to the destination. This record prevents an older copy or backup
-from restoring the moved-away identity. Recently deleted does not show it.
+A move to another space changes the quest membership. It keeps the quest id,
+its `LoroDoc`, and its occurrence keys. A move does not copy quest content
+into a different space document or create a new quest id.
 
-Each device remaps its own reminders and Focus history when the complete move
-destination is available. If the destination is missing, keep the old local
-rows. Move chains must reach a destination without returning to an earlier id.
-Cancel old notifications before scheduling the destination's eligible reminders.
-A move is not a transaction across documents or across Loro and SQLite.
+Reminders and Focus history keep the same quest id after a move. Cancel old
+notifications before scheduling the destination's eligible reminders. A move
+is not a transaction across documents or across Loro and SQLite.
+
+Device settings hold the list of moves that Fini has not completed. When Fini
+records a move, it does not change space membership or give a peer access to
+the quest.
+Fini records approval for a local move before it changes the documents.
+After a restart, Fini completes approved local moves. It changes local
+references and removes the completed move in one SQLite transaction.
+Shared moves remain pending until the device that first shared the quest can
+confirm the move. The current implementation does not complete shared moves.
+
+After a move, send future quest content only to peers allowed to read the
+destination. A source-space reference does not grant access to that content.
+Previously received data remains on the receiving device.
 
 For a list, select one stored copy per quest id in the requested spaces before
 applying the other read filters. An empty space filter means all local spaces.
@@ -148,7 +171,7 @@ A backup is a local ZIP file, not a clone of the live database.
 
 ### Archive contents
 
-Current exports use `fini-backup` format 4:
+Current exports use `fini-backup` format 5:
 
 ```text
 backup.zip
@@ -159,9 +182,10 @@ backup.zip
       snapshot.bin
 ```
 
-Each selected space has one full Loro snapshot, with history. It includes
-stored quests, soft-deleted quests, moved-away deletion records and occurrence
-marks. Export fails if a document has unreadable records or pending dependency
+Each selected space entry contains native snapshots for its space document
+and each included quest document. The quest snapshots include stored quests,
+soft-deleted quests, moved-away deletion records, and occurrence marks.
+Export fails if a document has unreadable records or pending dependency
 updates that its snapshot would omit.
 
 The manifest and archived space rows use metadata from the captured document
@@ -178,8 +202,9 @@ The manifest identifies the format and selected spaces and counts their stored
 records. Counts include deleted quests, moved-away records and repeated ids
 across documents. They are archive counts, not UI list counts.
 
-Import accepts format 3 through a separate historical SQLite reader. It does
-not run live database migrations on an archive. Other versions are rejected.
+Import also accepts format 3 through a separate historical SQLite reader and
+format 4 through the reader for the old space documents. It does not run live
+database migrations on an archive. Other versions are rejected.
 Validation rejects unsafe or duplicate ZIP entries, missing or undeclared
 files, invalid snapshots, and incorrect counts or references. Inspection uses
 isolated documents and does not open the live database.
@@ -232,6 +257,13 @@ Device data stays in SQLite. Keep the old synced tables unchanged and unused
 for one release; remove them in a separate next-release change. Historical
 backups use their own reader. A downgrade after cutover is not supported.
 
+The quest document conversion separates quest content from each old space
+document and keeps the old files. It keeps quest IDs, current values,
+occurrence keys, and device references. It does not copy native edit history.
+If two old spaces contain the same quest ID, startup stops without selecting
+one copy or changing the source files. The conversion uses the existing
+[migration history](../db.md#changes-to-document-files-only).
+
 Interrupted installation or migration requires a durable ownership record for
 that database and migration. New installations retain the original space seed
 values in that record, so recovery repeats the same logical initialization.
@@ -244,7 +276,6 @@ This recovery boundary is not a transaction across SQLite and document files.
 Directory flush is Unix-only. Checked rename does not provide an atomic
 no-replace guarantee against another writer.
 
-Independent upgrades keep the ordinary Loro merge behavior. There is no
-pre-upgrade sync requirement or timestamp-based first-merge rule. Descriptions
-use separate child texts before their first merge; this design does not add a
-special merge for edits made during that period.
+Close older app and CLI processes before conversion. The new sync format
+requires compatible versions on both devices. The file conversion does not
+add a rule for merging legacy edits after the upgrade.

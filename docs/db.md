@@ -137,6 +137,20 @@ remain pending until they run. Keep the schema fixed at its declared migration
 version; add later changes as ordinary migrations. A schema comparison test
 checks the fixed schema against the final historical SQL structure.
 
+#### Changes to document files only
+
+Migration 33 records the change from quests in space documents to separate
+quest documents. It does not change the SQLite schema. The SQL file uses
+`SELECT 1` so Diesel can record the version in its usual migration history.
+
+When version 33 is pending, startup runs the document conversion in Rust.
+Startup records the migration only after it writes and checks the new files.
+A new installation can record the version when it creates or verifies files
+in the new format. See [Cutover](architecture/data.md#cutover) for recovery.
+
+Keep the version check and the conversion together. If the SQL entry is
+removed, provide another way to detect and record the file conversion.
+
 ### Migration contract
 
 1. Define the final schema first: types, nullability, defaults, constraints, indexes, and foreign keys.

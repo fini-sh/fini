@@ -490,11 +490,17 @@ fn old_five_field_record_keeps_an_empty_database_on_the_historical_path() {
             "test interruption before the old fresh SQL commit"
         );
         assert!(conn.applied_migrations().unwrap().is_empty());
+        super::set_pragmas(&mut conn).unwrap();
         drop(conn);
         drop(stage);
+        let bytes = std::fs::read(&path).unwrap();
+        let record_path = dir.path().join(".fini-migration-32.json");
+        let record_bytes = std::fs::read(&record_path).unwrap();
         let _guard = HistoricalMigrations::reject();
         let error = try_open_db_at_path(&path).err().unwrap();
         assert!(error.contains("historical SQL migration 28"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read(record_path).unwrap(), record_bytes);
         let record = record.unwrap();
         if publish {
             SpaceDocsImport::compare_files(&dir.path().join("spaces"), &record).unwrap();
@@ -544,7 +550,12 @@ fn old_five_field_records_still_recover_the_sql_import() {
         drop(stage);
         let mut conn = try_open_db_at_path(&path).unwrap();
         if publish {
-            SpaceDocsImport::compare_files(&dir.path().join("spaces"), &record.unwrap()).unwrap();
+            let old = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path().join("old-spaces"))
+                .find(|folder| folder.is_dir())
+                .unwrap();
+            SpaceDocsImport::compare_files(&old, &record.unwrap()).unwrap();
         }
         let docs = LoroSpaceDocDataSource::new(dir.path()).unwrap();
         assert_eq!(
@@ -581,6 +592,198 @@ fn old_five_field_records_still_recover_the_sql_import() {
         );
         assert!(SpaceDocsImport::ownership_record(&path).unwrap().is_none());
     }
+}
+
+#[test]
+fn quest_documents_keep_updates_after_an_interruption() {
+    use super::space_docs_import::QuestDocsImport;
+    use loro::{ExportMode, LoroDoc};
+    for step in [0, 1, 2, 3, 4] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fini.db");
+        let mut conn = open_prior_db(&path, "00000000000031");
+        conn.batch_execute("INSERT INTO quests (id, space_id, title) VALUES ('quest', '1', 'First title');
+            INSERT INTO quest_occurrences (quest_id, period_key, status) VALUES ('quest', '2025-01-03', 'completed');
+            INSERT INTO reminders (id, quest_id, type, mm_offset) VALUES ('reminder', 'quest', 'relative', 10);
+            INSERT INTO notification_snoozes (reminder_id, fire_at_utc, created_at) VALUES ('reminder', '2030-01-01T00:05:00Z', '2030-01-01T00:00:00Z');").unwrap();
+        conn.run_pending_migrations(super::Migrations::new(&path).through_space_docs())
+            .unwrap();
+        let live_spaces = dir.path().join("spaces");
+        let live_quests = dir.path().join("quests");
+        let snapshot = std::fs::read(live_spaces.join("1/snapshot.bin")).unwrap();
+        let doc = LoroDoc::new();
+        doc.import(&snapshot).unwrap();
+        let before = doc.oplog_vv();
+        doc.get_map("meta")
+            .insert("name", "New space name")
+            .unwrap();
+        let quest = doc.get_map("quests").ensure_mergeable_map("quest").unwrap();
+        quest.insert("title", "New quest title").unwrap();
+        quest.insert("deleted_at", "2025-01-04T00:00:00Z").unwrap();
+        let update = doc.export(ExportMode::updates(&before)).unwrap();
+        std::fs::write(live_spaces.join("1/updates/123-0.bin"), &update).unwrap();
+        let mut folder = None;
+        if step > 0 {
+            let import = QuestDocsImport::new(&path);
+            let record = conn
+                .write_transaction(|conn| import.write_record(conn))
+                .unwrap();
+            let files = dir.path().join(&record.folder);
+            if step >= 2 {
+                std::fs::rename(&live_spaces, files.join("old-spaces")).unwrap();
+            }
+            if step >= 3 {
+                std::fs::rename(files.join("quests"), &live_quests).unwrap();
+            }
+            if step >= 4 {
+                std::fs::rename(files.join("spaces"), &live_spaces).unwrap();
+            }
+            folder = Some(files);
+        }
+        drop(conn);
+        let mut conn = try_open_db_at_path(&path).unwrap();
+        let docs = LoroSpaceDocDataSource::new(dir.path()).unwrap();
+        assert_eq!(docs.space("1").unwrap().name, "New space name");
+        let quests = docs.list_quests("1").unwrap();
+        assert_eq!(quests.len(), 1);
+        assert_eq!(quests[0].id, "quest");
+        assert_eq!(quests[0].title, "New quest title");
+        assert_eq!(
+            quests[0].deleted_at.as_deref(),
+            Some("2025-01-04T00:00:00Z")
+        );
+        let marks = docs.list_occurrences("1").unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].quest_id, "quest");
+        assert_eq!(marks[0].period_key, "2025-01-03");
+        assert_eq!(marks[0].status.as_deref(), Some("completed"));
+        assert_eq!(
+            crate::schema::reminders::table
+                .select(crate::schema::reminders::quest_id)
+                .first::<String>(&mut conn)
+                .unwrap(),
+            "quest"
+        );
+        assert_eq!(
+            crate::schema::notification_snoozes::table
+                .select(crate::schema::notification_snoozes::reminder_id)
+                .first::<String>(&mut conn)
+                .unwrap(),
+            "reminder"
+        );
+        assert!(!dir.path().join(".fini-migration-33.json").exists());
+        if let Some(folder) = folder {
+            assert_eq!(
+                std::fs::read(folder.join("old-spaces/1/snapshot.bin")).unwrap(),
+                snapshot
+            );
+            assert_eq!(
+                std::fs::read(folder.join("old-spaces/1/updates/123-0.bin")).unwrap(),
+                update
+            );
+        }
+    }
+}
+
+#[test]
+fn migration_33_keeps_changed_source_and_output_files() {
+    use super::space_docs_import::QuestDocsImport;
+    for change in [
+        "source rows",
+        "source files",
+        "output files",
+        "quest folder",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fini.db");
+        let mut conn = open_prior_db(&path, "00000000000031");
+        conn.run_pending_migrations(super::Migrations::new(&path).through_space_docs())
+            .unwrap();
+        let record_path = dir.path().join(".fini-migration-33.json");
+        let snapshot = dir.path().join("spaces/1/snapshot.bin");
+        let original = std::fs::read(&snapshot).unwrap();
+        let changed = if change == "quest folder" {
+            let quests = dir.path().join("quests");
+            std::fs::create_dir(&quests).unwrap();
+            Some(quests.join("existing"))
+        } else {
+            let import = QuestDocsImport::new(&path);
+            let record = conn
+                .write_transaction(|conn| import.write_record(conn))
+                .unwrap();
+            let folder = dir.path().join(record.folder);
+            match change {
+                "source rows" => {
+                    conn.batch_execute("UPDATE spaces SET name = 'Changed' WHERE id = '1';")
+                        .unwrap();
+                    None
+                }
+                "source files" => Some(dir.path().join("spaces/1/updates/changed.bin")),
+                _ => Some(folder.join("spaces/1/updates/changed.bin")),
+            }
+        };
+        if let Some(file) = &changed {
+            std::fs::write(file, b"keep this file").unwrap();
+        }
+        let record_bytes = std::fs::read(&record_path).ok();
+        drop(conn);
+        let error = try_open_db_at_path(&path).err().unwrap();
+        assert!(
+            error.contains("changed") || error.contains("exists without a migration record"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&record_path).ok(), record_bytes);
+        assert_eq!(std::fs::read(snapshot).unwrap(), original);
+        if let Some(file) = changed {
+            assert_eq!(std::fs::read(file).unwrap(), b"keep this file");
+        }
+        let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            conn.applied_migrations()
+                .unwrap()
+                .into_iter()
+                .max()
+                .unwrap()
+                .to_string(),
+            "00000000000032"
+        );
+    }
+}
+
+#[test]
+fn migration_33_does_not_replace_two_copies_with_one_quest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fini.db");
+    let mut conn = open_prior_db(&path, "00000000000031");
+    conn.batch_execute(
+        "INSERT INTO quests (id, space_id, title) VALUES ('quest', '1', 'First title');",
+    )
+    .unwrap();
+    conn.run_pending_migrations(super::Migrations::new(&path).through_space_docs())
+        .unwrap();
+    drop(conn);
+    let first = dir.path().join("spaces/1/snapshot.bin");
+    let second = dir.path().join("spaces/2/snapshot.bin");
+    let first_bytes = std::fs::read(&first).unwrap();
+    let doc = loro::LoroDoc::new();
+    doc.import(&first_bytes).unwrap();
+    doc.get_map("meta").insert("name", "Family").unwrap();
+    doc.get_map("quests")
+        .ensure_mergeable_map("quest")
+        .unwrap()
+        .insert("title", "Second title")
+        .unwrap();
+    let second_bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
+    std::fs::write(&second, &second_bytes).unwrap();
+    let error = try_open_db_at_path(&path).err().unwrap();
+    assert!(
+        error.contains("More than one space contains quest quest"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(first).unwrap(), first_bytes);
+    assert_eq!(std::fs::read(second).unwrap(), second_bytes);
+    assert!(!dir.path().join("quests").exists());
+    assert!(!dir.path().join(".fini-migration-33.json").exists());
 }
 
 #[cfg(feature = "cli-plane")]

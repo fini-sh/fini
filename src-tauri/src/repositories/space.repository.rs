@@ -1,5 +1,7 @@
 use super::{DbDataSource, LocalWrite, SpaceDocDataSource};
-use crate::models::{CreateSpaceInput, Quest, QuestOccurrence, Reminder, Space, UpdateSpaceInput};
+use crate::models::{
+    ChannelKind, CreateSpaceInput, Quest, QuestOccurrence, Reminder, Space, UpdateSpaceInput,
+};
 use crate::services::db::utc_now;
 use std::{collections::HashSet, sync::Arc};
 
@@ -170,6 +172,18 @@ impl SpaceRepository {
     }
     pub fn version_vector(&self, id: &str) -> Result<Vec<u8>, String> {
         self.docs.version_vector(id)
+    }
+    pub(crate) fn record_space_device(
+        &self,
+        space: &str,
+        vector: &[u8],
+        peer: &str,
+        key: &str,
+        kind: ChannelKind,
+        local_key: &str,
+    ) -> Result<bool, String> {
+        self.docs
+            .record_space_device(space, vector, peer, key, kind, local_key)
     }
     pub fn compare_version_vector(&self, id: &str, peer: &[u8]) -> Result<bool, String> {
         self.docs.compare_version_vector(id, peer)

@@ -109,6 +109,14 @@ impl Fixture {
                 .unwrap();
         }
     }
+
+    fn open_link(&self, pipe: DuplexStream, key: String) -> PipeLink {
+        self.service
+            .devices
+            .update("peer-a", "Peer A", Some(&key))
+            .unwrap();
+        PipeLink::new(pipe, key)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -190,10 +198,11 @@ struct PipeLink {
     sender: Option<PipeSender>,
     buffer: Vec<u8>,
     closed: Arc<Mutex<Option<u32>>>,
+    key: String,
 }
 
 impl PipeLink {
-    fn new(pipe: DuplexStream) -> Self {
+    fn new(pipe: DuplexStream, key: String) -> Self {
         let (read, write) = tokio::io::split(pipe);
         Self {
             read,
@@ -205,18 +214,22 @@ impl PipeLink {
             }),
             buffer: Vec::new(),
             closed: Arc::default(),
+            key,
         }
     }
 
-    fn chunk(index: usize, value: u8) -> PeerFrame {
+    fn chunk(index: usize, value: u8, vector: &Arc<[u8]>) -> SessionCommand {
         const CHUNK_LEN: usize = 128 * 1024;
-        PeerFrame::SpaceUpdates {
-            space_id: "1".to_string(),
-            updates: STANDARD.encode(vec![value; CHUNK_LEN]),
-            update_id: "test-update".to_string(),
-            offset: index * CHUNK_LEN,
-            total_len: 3 * CHUNK_LEN,
-        }
+        SessionCommand::SendUpdates(
+            PeerFrame::SpaceUpdates {
+                space_id: "1".to_string(),
+                updates: STANDARD.encode(vec![value; CHUNK_LEN]),
+                update_id: "test-update".to_string(),
+                offset: index * CHUNK_LEN,
+                total_len: 3 * CHUNK_LEN,
+            },
+            Arc::clone(vector),
+        )
     }
 }
 
@@ -224,6 +237,10 @@ impl PipeLink {
 impl DataLink for PipeLink {
     fn kind(&self) -> ChannelKind {
         ChannelKind::Bluetooth
+    }
+
+    fn peer_key(&self) -> Option<String> {
+        Some(self.key.clone())
     }
 
     async fn send(&mut self, payload: Vec<u8>) -> Result<(), String> {
@@ -283,17 +300,18 @@ async fn sessions_receive_ordered_chunks_while_both_writes_exceed_pipe_capacity(
     let (b_tx, b_rx) = queues.remove(0);
     // Every encoded chunk exceeds each byte pipe's capacity, in both directions.
     let (a_pipe, b_pipe) = tokio::io::duplex(64);
+    let a_link = a.open_link(a_pipe, b.service.identity.endpoint_id.clone());
+    let b_link = b.open_link(b_pipe, a.service.identity.endpoint_id.clone());
+    let a_vector = a.service.docs.version_vector("1").unwrap().into();
+    let b_vector = b.service.docs.version_vector("1").unwrap().into();
     let drive = async {
         for index in 0..3 {
-            a_tx.send(SessionCommand::Forward(PipeLink::chunk(index, index as u8)))
+            a_tx.send(PipeLink::chunk(index, index as u8, &a_vector))
                 .await
                 .unwrap();
-            b_tx.send(SessionCommand::Forward(PipeLink::chunk(
-                index,
-                10 + index as u8,
-            )))
-            .await
-            .unwrap();
+            b_tx.send(PipeLink::chunk(index, 10 + index as u8, &b_vector))
+                .await
+                .unwrap();
         }
         for fixture in [&a, &b] {
             loop {
@@ -316,10 +334,8 @@ async fn sessions_receive_ordered_chunks_while_both_writes_exceed_pipe_capacity(
     };
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
-            a.service
-                .start_session(Box::new(PipeLink::new(a_pipe)), a_rx, "peer-a"),
-            b.service
-                .start_session(Box::new(PipeLink::new(b_pipe)), b_rx, "peer-a"),
+            a.service.start_session(Box::new(a_link), a_rx, "peer-a"),
+            b.service.start_session(Box::new(b_link), b_rx, "peer-a"),
             drive,
         );
     })
@@ -348,18 +364,16 @@ async fn a_close_signal_stops_a_blocked_write_with_a_full_mailbox() {
     assert!(f
         .service
         .try_claim_session("peer-a", ChannelKind::Bluetooth, tx.clone()));
-    tx.send(SessionCommand::Forward(PipeLink::chunk(0, 1)))
-        .await
-        .unwrap();
+    let vector = f.service.docs.version_vector("1").unwrap().into();
+    tx.send(PipeLink::chunk(0, 1, &vector)).await.unwrap();
     let (pipe, _peer) = tokio::io::duplex(64);
-    let link = PipeLink::new(pipe);
+    let link = f.open_link(pipe, iroh::SecretKey::generate().public().to_string());
     let started = link.sender.as_ref().unwrap().started.clone();
     let dropped = link.sender.as_ref().unwrap().dropped.clone();
     let closed = link.closed.clone();
     let close = async {
         started.notified().await;
-        tx.try_send(SessionCommand::Forward(PipeLink::chunk(1, 2)))
-            .unwrap();
+        tx.try_send(PipeLink::chunk(1, 2, &vector)).unwrap();
         assert_eq!(tx.capacity(), 0);
         assert!(f.service.close_session_on("peer-a", ChannelKind::Bluetooth));
     };
@@ -392,11 +406,10 @@ async fn canceling_a_session_releases_its_blocked_writer_and_claim() {
     assert!(f
         .service
         .try_claim_session("peer-a", ChannelKind::Bluetooth, tx.clone()));
-    tx.send(SessionCommand::Forward(PipeLink::chunk(0, 1)))
-        .await
-        .unwrap();
+    let vector = f.service.docs.version_vector("1").unwrap().into();
+    tx.send(PipeLink::chunk(0, 1, &vector)).await.unwrap();
     let (pipe, _peer) = tokio::io::duplex(64);
-    let link = PipeLink::new(pipe);
+    let link = f.open_link(pipe, iroh::SecretKey::generate().public().to_string());
     let started = link.sender.as_ref().unwrap().started.clone();
     let dropped = link.sender.as_ref().unwrap().dropped.clone();
     let mut session = Box::pin(f.service.start_session(Box::new(link), rx, "peer-a"));
@@ -427,11 +440,10 @@ async fn session_errors_release_the_writer_and_session() {
         assert!(f
             .service
             .try_claim_session("peer-a", ChannelKind::Bluetooth, tx.clone()));
-        tx.send(SessionCommand::Forward(PipeLink::chunk(0, 1)))
-            .await
-            .unwrap();
+        let vector = f.service.docs.version_vector("1").unwrap().into();
+        tx.send(PipeLink::chunk(0, 1, &vector)).await.unwrap();
         let (pipe, mut peer) = tokio::io::duplex(64);
-        let mut link = PipeLink::new(pipe);
+        let mut link = f.open_link(pipe, iroh::SecretKey::generate().public().to_string());
         link.sender.as_mut().unwrap().fail = write_error;
         let started = link.sender.as_ref().unwrap().started.clone();
         let dropped = link.sender.as_ref().unwrap().dropped.clone();
