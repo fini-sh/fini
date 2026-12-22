@@ -4,8 +4,8 @@ use std::fs;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use loro::{
     Container, ContainerType, ExportMode, LoroDoc, LoroMap, LoroText, LoroValue, ValueOrContainer,
@@ -19,6 +19,14 @@ use crate::models::quest::{energy_name, parse_energy_name, parse_priority_name, 
 use crate::models::{ChannelKind, Quest, QuestOccurrence, Space};
 
 type VersionVectors = BTreeMap<String, BTreeMap<u64, i32>>;
+
+#[derive(Clone)]
+enum SpaceRead {
+    Unloaded,
+    Loading,
+    Ready(String),
+    Failed(String),
+}
 
 /// The lock covers doc edits, imports, file publication, and cache publication.
 /// Each tuple holds the space doc, metadata, update names, and last snapshot bytes.
@@ -34,12 +42,9 @@ pub struct LoroSpaceDocDataSource {
     sources: Mutex<BTreeMap<String, Arc<Self>>>,
     released_sources: Mutex<Vec<std::sync::Weak<Self>>>,
     local_data: Mutex<Option<Arc<dyn super::DbDataSource>>>,
-    loaded: AtomicBool,
-    revision: AtomicU64,
-    error: Mutex<Option<String>>,
+    status: Mutex<(SpaceRead, u64)>,
     closed: Arc<AtomicBool>,
     docs: Mutex<BTreeMap<String, (LoroDoc, Space, BTreeSet<PathBuf>, Option<Vec<u8>>)>>,
-    needs_reload: AtomicBool,
 }
 
 impl LoroSpaceDocDataSource {
@@ -54,12 +59,9 @@ impl LoroSpaceDocDataSource {
             sources: Mutex::new(BTreeMap::new()),
             released_sources: Mutex::new(Vec::new()),
             local_data: Mutex::new(None),
-            loaded: AtomicBool::new(false),
-            revision: AtomicU64::new(0),
-            error: Mutex::new(None),
+            status: Mutex::new((SpaceRead::Unloaded, 0)),
             closed: Arc::new(AtomicBool::new(false)),
             docs: Mutex::new(BTreeMap::new()),
-            needs_reload: AtomicBool::new(false),
         })
     }
 
@@ -83,12 +85,9 @@ impl LoroSpaceDocDataSource {
                     sources: Mutex::new(BTreeMap::new()),
                     released_sources: Mutex::new(Vec::new()),
                     local_data: Mutex::new(None),
-                    loaded: AtomicBool::new(false),
-                    revision: AtomicU64::new(0),
-                    error: Mutex::new(None),
+                    status: Mutex::new((SpaceRead::Unloaded, 0)),
                     closed: self.closed.clone(),
                     docs: Mutex::new(BTreeMap::new()),
-                    needs_reload: AtomicBool::new(false),
                 })
             })
             .clone())
@@ -100,6 +99,7 @@ impl LoroSpaceDocDataSource {
     )]
     fn docs(
         &self,
+        read_files: bool,
     ) -> Result<
         MutexGuard<'_, BTreeMap<String, (LoroDoc, Space, BTreeSet<PathBuf>, Option<Vec<u8>>)>>,
         String,
@@ -115,21 +115,20 @@ impl LoroSpaceDocDataSource {
             self.read_docs(&mut docs)?;
             return Ok(docs);
         }
-        if let Some(error) = self.error.lock().map_err(|e| e.to_string())?.clone() {
-            return Err(error);
-        }
-        if !self.loaded.load(Ordering::Acquire) || self.needs_reload.load(Ordering::Acquire) {
+        let ready = match &self.status.lock().map_err(|e| e.to_string())?.0 {
+            SpaceRead::Failed(error) => return Err(error.clone()),
+            state => matches!(state, SpaceRead::Ready(_)),
+        };
+        if read_files || !ready {
             docs.clear();
-            if let Err(error) = self.read_docs(&mut docs) {
-                *self.error.lock().map_err(|e| e.to_string())? = Some(error.clone());
-                self.revision.fetch_add(1, Ordering::Release);
-                return Err(error);
-            }
-            self.loaded.store(true, Ordering::Release);
-            self.needs_reload.store(false, Ordering::Release);
-            self.revision.fetch_add(1, Ordering::Release);
+            self.read_docs(&mut docs)?;
         }
         Ok(docs)
+    }
+
+    fn set_status(&self, status: SpaceRead) -> Result<(), String> {
+        self.status.lock().map_err(|e| e.to_string())?.0 = status;
+        Ok(())
     }
 
     pub(super) fn is_id(id: &str) -> bool {
@@ -491,22 +490,37 @@ impl LoroSpaceDocDataSource {
         &self,
         docs: &mut BTreeMap<String, (LoroDoc, Space, BTreeSet<PathBuf>, Option<Vec<u8>>)>,
     ) -> Result<(), String> {
-        let mut next = BTreeMap::new();
         if let Some(id) = &self.selected {
+            {
+                // Keep the last name during a read of a ready space.
+                let mut status = self.status.lock().map_err(|e| e.to_string())?;
+                if !matches!(status.0, SpaceRead::Ready(_)) {
+                    status.0 = SpaceRead::Loading;
+                }
+            }
+            let (state, result) = match self.read_space(id) {
+                Ok(entry) => {
+                    let name = entry.1.name.clone();
+                    docs.insert(id.clone(), entry);
+                    (SpaceRead::Ready(name), Ok(()))
+                }
+                Err(error) => {
+                    let error = format!("space {id}: {error}");
+                    (SpaceRead::Failed(error.clone()), Err(error))
+                }
+            };
+            let mut status = self.status.lock().map_err(|e| e.to_string())?;
+            *status = (state, status.1.wrapping_add(1));
+            return result;
+        }
+        let mut next = BTreeMap::new();
+        for id in self.space_ids()? {
+            let source = self.source(&id)?;
+            let loaded = source.docs(false)?;
             next.insert(
                 id.clone(),
-                self.read_space(id)
-                    .map_err(|error| format!("space {id}: {error}"))?,
+                loaded.get(&id).ok_or("space cache is absent")?.clone(),
             );
-        } else {
-            for id in self.space_ids()? {
-                let source = self.source(&id)?;
-                let loaded = source.docs()?;
-                next.insert(
-                    id.clone(),
-                    loaded.get(&id).ok_or("space cache is absent")?.clone(),
-                );
-            }
         }
         *docs = next;
         Ok(())
@@ -873,8 +887,7 @@ impl LoroSpaceDocDataSource {
         id: &str,
         work: impl FnOnce(&LoroDoc) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.needs_reload.store(true, Ordering::Release);
-        let mut docs = self.docs()?;
+        let mut docs = self.docs(true)?;
         let entry = docs
             .get_mut(id)
             .ok_or_else(|| format!("space not found: {id}"))?;
@@ -899,9 +912,10 @@ impl LoroSpaceDocDataSource {
             Ok(())
         })();
         if let Err(error) = &result {
-            *self.error.lock().map_err(|e| e.to_string())? = Some(error.clone());
             docs.remove(id);
-            self.needs_reload.store(true, Ordering::Release);
+            self.set_status(SpaceRead::Failed(error.clone()))?;
+        } else {
+            self.set_status(SpaceRead::Ready(entry.1.name.clone()))?;
         }
         result
     }
@@ -1019,55 +1033,35 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
     }
 
     fn space_status(&self, id: &str) -> Result<SpaceStatus, String> {
-        if self.closed.load(Ordering::Acquire) {
-            return Ok(SpaceStatus {
-                id: id.into(),
-                name: None,
-                state: SpaceLoadState::Failed,
-                error: Some("space source is closed".into()),
-            });
-        }
-        let source = match self.source(id) {
-            Ok(source) => source,
-            Err(error) => {
-                return Ok(SpaceStatus {
-                    id: id.into(),
-                    name: None,
-                    state: SpaceLoadState::Failed,
-                    error: Some(error),
-                })
+        let status = match self.source(id) {
+            Ok(source) if source.docs.is_poisoned() => {
+                SpaceRead::Failed("space document lock failed".into())
             }
+            Ok(source) => source.status.lock().map_err(|e| e.to_string())?.0.clone(),
+            Err(error) => SpaceRead::Failed(error),
         };
-        let mut status = SpaceStatus {
+        let status = if self.closed.load(Ordering::Acquire) {
+            SpaceRead::Failed("space source is closed".into())
+        } else {
+            status
+        };
+        let (state, name, error) = match status {
+            SpaceRead::Unloaded => (SpaceLoadState::Unloaded, None, None),
+            SpaceRead::Loading => (SpaceLoadState::Loading, None, None),
+            SpaceRead::Ready(name) => (SpaceLoadState::Ready, Some(name), None),
+            SpaceRead::Failed(error) => (SpaceLoadState::Failed, None, Some(error)),
+        };
+        Ok(SpaceStatus {
             id: id.into(),
-            name: None,
-            state: SpaceLoadState::Unloaded,
-            error: None,
-        };
-        match source.docs.try_lock() {
-            Err(TryLockError::WouldBlock) => status.state = SpaceLoadState::Loading,
-            Err(TryLockError::Poisoned(error)) => {
-                status.state = SpaceLoadState::Failed;
-                status.error = Some(error.to_string());
-            }
-            Ok(docs) => {
-                if let Some(error) = source.error.lock().map_err(|e| e.to_string())?.clone() {
-                    status.state = SpaceLoadState::Failed;
-                    status.error = Some(error);
-                } else if source.needs_reload.load(Ordering::Acquire) {
-                    status.state = SpaceLoadState::Unloaded;
-                } else if let Some(entry) = docs.get(id) {
-                    status.state = SpaceLoadState::Ready;
-                    status.name = Some(entry.1.name.clone());
-                }
-            }
-        }
-        Ok(status)
+            name,
+            state,
+            error,
+        })
     }
 
     fn space(&self, id: &str) -> Result<Space, String> {
         let source = self.source(id)?;
-        let docs = source.docs()?;
+        let docs = source.docs(false)?;
         docs.get(id)
             .map(|entry| entry.1.clone())
             .ok_or_else(|| format!("space not found: {id}"))
@@ -1077,50 +1071,34 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
     /// An explicit call can read again after failure. It does not reset data or start services.
     fn start_space(&self, id: &str) -> Result<(), String> {
         let source = self.source(id)?;
-        let revision = source.revision.load(Ordering::Acquire);
+        let revision = source.status.lock().map_err(|e| e.to_string())?.1;
         let mut docs = source.docs.lock().map_err(|e| e.to_string())?;
         if self.closed.load(Ordering::Acquire) {
             return Err("space source is closed".into());
         }
-        if source.revision.load(Ordering::Acquire) != revision {
-            if let Some(error) = source.error.lock().map_err(|e| e.to_string())?.clone() {
-                return Err(error);
-            }
-        }
-        if source.error.lock().map_err(|e| e.to_string())?.is_none()
-            && source.loaded.load(Ordering::Acquire)
-            && !source.needs_reload.load(Ordering::Acquire)
-            && docs.contains_key(id)
         {
-            return Ok(());
+            let status = source.status.lock().map_err(|e| e.to_string())?;
+            match &status.0 {
+                SpaceRead::Ready(_) if docs.contains_key(id) => return Ok(()),
+                SpaceRead::Failed(error) if status.1 != revision => {
+                    return Err(error.clone());
+                }
+                _ => {}
+            }
         }
         docs.clear();
-        let result = match source.read_docs(&mut docs) {
-            Ok(()) => {
-                *source.error.lock().map_err(|e| e.to_string())? = None;
-                source.loaded.store(true, Ordering::Release);
-                source.needs_reload.store(false, Ordering::Release);
-                Ok(())
-            }
-            Err(error) => {
-                *source.error.lock().map_err(|e| e.to_string())? = Some(error.clone());
-                Err(error)
-            }
-        };
-        source.revision.fetch_add(1, Ordering::Release);
-        result
+        source.read_docs(&mut docs)
     }
 
     fn list_spaces(&self) -> Result<Vec<Space>, String> {
-        Ok(self.docs()?.values().map(|e| e.1.clone()).collect())
+        Ok(self.docs(false)?.values().map(|e| e.1.clone()).collect())
     }
 
     fn list_quests(&self, space_id: &str) -> Result<Vec<Quest>, String> {
         if self.selected.is_none() {
             return self.source(space_id)?.list_quests(space_id);
         }
-        self.needs_reload.store(true, Ordering::Release);
-        let docs = self.docs()?;
+        let docs = self.docs(true)?;
         let entry = docs.get(space_id).ok_or("space not found")?;
         let quests = Self::read_quest_numbers(&entry.0)?
             .keys()
@@ -1218,11 +1196,8 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
             );
             Ok(())
         })();
-        if result.is_err() {
-            self.needs_reload.store(true, Ordering::Release);
-        } else {
-            self.loaded.store(true, Ordering::Release);
-            *self.error.lock().map_err(|e| e.to_string())? = None;
+        if result.is_ok() {
+            self.set_status(SpaceRead::Ready(space.name.clone()))?;
         }
         result
     }
@@ -1254,7 +1229,7 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
                 Ok(())
             });
         }
-        let mut docs = self.docs()?;
+        let mut docs = self.docs(false)?;
         if let Some(entry) = docs.get(space_id) {
             Self::read_cache(&entry.0, space_id)?;
         }
@@ -1266,17 +1241,18 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                self.needs_reload.store(true, Ordering::Release);
+                self.set_status(SpaceRead::Unloaded)?;
                 return Err(e.to_string());
             }
         }
         if self.root.exists() {
             if let Err(error) = Self::sync_directory(&self.root) {
-                self.needs_reload.store(true, Ordering::Release);
+                self.set_status(SpaceRead::Unloaded)?;
                 return Err(error);
             }
         }
         docs.remove(space_id);
+        self.set_status(SpaceRead::Unloaded)?;
         Ok(())
     }
 
@@ -1526,8 +1502,7 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
                 self.source(space_id)?.version_vector(space_id)
             });
         }
-        self.needs_reload.store(true, Ordering::Release);
-        let docs = self.docs()?;
+        let docs = self.docs(true)?;
         let doc = &docs.get(space_id).ok_or("space not found")?.0;
         let mut vectors = BTreeMap::from([(
             String::new(),
@@ -1738,8 +1713,7 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
             }
             let _lock = self.docs.lock().map_err(|e| e.to_string())?;
             let source = self.source(space_id)?;
-            source.needs_reload.store(true, Ordering::Release);
-            let mut docs = source.docs()?;
+            let mut docs = source.docs(true)?;
             let entry = docs.get_mut(space_id).ok_or("space not found")?;
             let before = Self::read_quest_numbers(&entry.0)?;
             let doc = entry.0.fork();
@@ -1791,14 +1765,18 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
                 self.quests.import_updates(&id, &native)?;
             }
             if doc.oplog_vv() != entry.0.oplog_vv() {
-                source.needs_reload.store(true, Ordering::Release);
-                let name = source.write_update(space_id, &doc, &bytes)?;
+                let name = match source.write_update(space_id, &doc, &bytes) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        source.set_status(SpaceRead::Unloaded)?;
+                        return Err(error);
+                    }
+                };
                 entry.2.insert(name);
                 entry.0 = doc;
-                source.needs_reload.store(false, Ordering::Release);
             }
             entry.1 = space;
-            Ok(())
+            source.set_status(SpaceRead::Ready(entry.1.name.clone()))
         })
     }
 
@@ -1808,8 +1786,7 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
                 self.source(space_id)?.export_snapshot(space_id)
             });
         }
-        self.needs_reload.store(true, Ordering::Release);
-        let docs = self.docs()?;
+        let docs = self.docs(true)?;
         let doc = &docs.get(space_id).ok_or("space not found")?.0;
         if doc
             .export_pending_updates()
@@ -1883,8 +1860,7 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
                 self.source(space_id)?.export_snapshot_file(space_id)
             });
         }
-        self.needs_reload.store(true, Ordering::Release);
-        let mut docs = self.docs()?;
+        let mut docs = self.docs(true)?;
         self.write_snapshot(space_id, docs.get_mut(space_id).ok_or("space not found")?)
     }
 
