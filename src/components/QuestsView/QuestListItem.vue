@@ -30,6 +30,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   toggle: [];
+  press: [input: { event: PointerEvent; openMenu?: () => void }];
 }>();
 
 const store = useQuestStore();
@@ -55,6 +56,18 @@ const renderFlags = computed(() => ({
 function onContextMenu(e: MouseEvent) {
   if (!store.ready) return;
   contextMenu.open(e, questMenu.items.value);
+}
+
+function onPointerDown(event: PointerEvent) {
+  const { clientX, clientY } = event;
+  emit("press", {
+    event,
+    openMenu: () => onContextMenu(new MouseEvent("contextmenu", { clientX, clientY })),
+  });
+}
+
+function onCheckboxPointerDown(event: PointerEvent) {
+  emit("press", { event });
 }
 
 const pendingScopeAction = ref<{ quest: Quest; patch: UpdateQuestInput } | null>(null);
@@ -171,6 +184,7 @@ function pillText(): string {
     v-if="renderFlags.collapsed"
     class="quest-row-surface"
     @click="emit('toggle')"
+    @pointerdown="onPointerDown"
     @contextmenu="onContextMenu"
   >
     <!-- History: check glyph restores; Active: empty square completes -->
@@ -179,9 +193,16 @@ function pillText(): string {
       class="quest-check"
       :class="quest.status"
       :aria-label="`Make ${quest.title} active`"
+      @pointerdown.stop="onCheckboxPointerDown"
       @click.prevent.stop="updateStatus"
     />
-    <button v-else class="quest-check" :aria-label="`Complete ${quest.title}`" @click.stop="completeQuest" />
+    <button
+      v-else
+      class="quest-check"
+      :aria-label="`Complete ${quest.title}`"
+      @pointerdown.stop="onCheckboxPointerDown"
+      @click.stop="completeQuest"
+    />
 
     <span
       v-if="renderFlags.closed"

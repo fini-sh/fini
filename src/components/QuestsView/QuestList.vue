@@ -19,38 +19,33 @@ function toggle(id: string) {
   expandedId.value = expandedId.value === id ? null : id;
 }
 
-// ── Drag-and-drop ─────────────────────────────────────────────────────────────
-// A mouse drags after it moves a few pixels with the button down. A finger or
-// a pen drags after a long press, so that a short move still scrolls the
-// list and a long press with no move still opens the context menu.
-
-/** How long a finger stays on a row before the row can move. */
 const LONG_PRESS_MS = 350;
-/** How far a pointer moves before it is a move and not a tap. */
+const CONTEXT_MENU_MS = 1000;
 const MOVE_SLOP_PX = 8;
 const MOUSE_POINTER = "mouse";
 
-/** A pointer that is down on a row, before the drag starts. */
 interface Press {
   id: string;
   pointerId: number;
+  pointerType: string;
+  target: EventTarget | null;
   x: number;
   y: number;
-  isMouse: boolean;
+  openMenu?: () => void;
   timer: number | null;
+  endTime: number | null;
 }
 
 /** The row that moves, and the index it has in the list now. */
 interface Drag {
   id: string;
-  pointerId: number;
   index: number;
 }
 
 const drag = ref<Drag | null>(null);
 let press: Press | null = null;
-/** True after a drop, so that the click that follows does not open the row. */
-let dropped = false;
+let preventClick = false;
+let menuPress: Press | null = null;
 const rowElements = new Map<string, HTMLElement>();
 
 /** The quests as the list shows them: during a drag, the moved row is at its new index. */
@@ -79,39 +74,53 @@ function rowClass(quest: Quest): string {
   return drag.value && store.questId(drag.value.id) === quest.id ? "quest-row quest-row-dragging" : "quest-row";
 }
 
-function onPointerDown(event: PointerEvent, quest: Quest) {
-  if (!store.ready) return;
-  dropped = false;
-  const startsPress = props.reorderable && !press && !drag.value && event.button === 0;
-  if (!startsPress || expandedId.value === store.questKey(quest)) return;
-  const isMouse = event.pointerType === MOUSE_POINTER;
-  press = { id: quest.id, pointerId: event.pointerId, x: event.clientX, y: event.clientY, isMouse, timer: null };
-  if (!isMouse) press.timer = window.setTimeout(startDrag, LONG_PRESS_MS);
-  window.addEventListener("pointermove", onPointerMove);
-  window.addEventListener("pointerup", onPointerUp);
-  window.addEventListener("pointercancel", cancelDrag);
+function onPointerDownCapture(event: PointerEvent) {
+  if (event.isPrimary) menuPress = null;
+  if (!press) preventClick = false;
 }
 
-function startDrag() {
+function onPointerDown(quest: Quest, { event, openMenu }: { event: PointerEvent; openMenu?: () => void }) {
+  if (!store.ready || press || !event.isPrimary || event.button !== 0) return;
+  const checkbox = !openMenu && event.pointerType !== MOUSE_POINTER;
+  if (!openMenu && !props.reorderable && !checkbox) return;
+  press = {
+    id: quest.id, pointerId: event.pointerId, pointerType: event.pointerType, target: event.currentTarget,
+    x: event.clientX, y: event.clientY, openMenu, endTime: null,
+    timer: openMenu || props.reorderable ? window.setTimeout(startHold, LONG_PRESS_MS) : null,
+  };
+  if (checkbox) menuPress = press;
+  window.addEventListener("pointermove", onPointerMove);
+  window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("pointercancel", onPointerCancel);
+  window.addEventListener("blur", stopListening);
+  if (checkbox && props.reorderable) window.addEventListener("touchmove", blockScroll, { passive: false });
+}
+
+function startHold() {
   if (!store.ready) { stopListening(); return; }
   if (!press) return;
+  if (press.openMenu) {
+    preventClick = true;
+    menuPress = press;
+    press.openMenu();
+    return;
+  }
+  if (!props.reorderable) return;
   const id = store.questId(press.id);
   const index = props.quests.findIndex((quest) => quest.id === id);
-  if (index !== -1) drag.value = { id: press.id, pointerId: press.pointerId, index };
-  clearPress();
-  // A finger that drags must not scroll the page.
-  window.addEventListener("touchmove", blockScroll, { passive: false });
+  if (index !== -1) {
+    preventClick = true;
+    drag.value = { id: press.id, index };
+  }
 }
 
 function onPointerMove(event: PointerEvent) {
-  if (press && event.pointerId === press.pointerId) {
-    const moved = Math.hypot(event.clientX - press.x, event.clientY - press.y) > MOVE_SLOP_PX;
-    if (!moved) return;
-    // A mouse that moves starts the drag; a finger that moves before the long press scrolls.
-    if (press.isMouse) startDrag();
-    else stopListening();
+  if (event.pointerId !== press?.pointerId) return;
+  if (drag.value) {
+    moveDrag(event.clientY);
+  } else if (!preventClick && Math.hypot(event.clientX - press.x, event.clientY - press.y) > MOVE_SLOP_PX) {
+    stopListening();
   }
-  if (drag.value && event.pointerId === drag.value.pointerId) moveDrag(event.clientY);
 }
 
 /** Puts the moved row at the index of the row under the pointer. */
@@ -127,10 +136,10 @@ function moveDrag(clientY: number) {
 }
 
 function onPointerUp(event: PointerEvent) {
+  if (event.pointerId !== press?.pointerId) return;
   const state = drag.value;
   stopListening();
-  if (!state || event.pointerId !== state.pointerId) return;
-  void dropRow(state);
+  if (state) void dropRow(state);
 }
 
 /** The move of a drop: before the row after the moved row, or after the row
@@ -154,18 +163,30 @@ async function dropRow(state: Drag) {
   if (from === -1) return;
   const placement = placementAt(rowsWithDrag(props.quests, state), state.index);
   if (from === state.index || !placement) return;
-  dropped = true;
   await store.moveQuest(state.id, placement);
 }
 
-/** A long press with no move opens the context menu: then the row does not move. */
-function onContextMenu() {
+function onKeyDownCapture(event: KeyboardEvent) {
+  if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) menuPress = null;
+}
+
+function onContextMenuCapture(event: MouseEvent) {
+  // The system can send this event after pointerup or pointercancel.
+  if (menuPress?.target && event.composedPath().includes(menuPress.target)
+    && (menuPress.endTime === null || performance.now() - menuPress.endTime < CONTEXT_MENU_MS)
+    && (!(event instanceof PointerEvent)
+      || (event.pointerId === menuPress.pointerId && event.pointerType === menuPress.pointerType))) {
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
+  if (press?.timer != null) preventClick = true;
   stopListening();
 }
 
 function onClickCapture(event: MouseEvent) {
-  if (!dropped) return;
-  dropped = false;
+  if (!preventClick || event.detail === 0) return;
+  preventClick = false;
   event.stopPropagation();
   event.preventDefault();
 }
@@ -174,21 +195,21 @@ function blockScroll(event: TouchEvent) {
   if (drag.value) event.preventDefault();
 }
 
-function clearPress() {
-  if (press?.timer !== null && press?.timer !== undefined) window.clearTimeout(press.timer);
-  press = null;
-}
-
-function cancelDrag() {
-  stopListening();
+function onPointerCancel(event: PointerEvent) {
+  if (event.pointerId === press?.pointerId) stopListening();
 }
 
 function stopListening() {
-  clearPress();
+  if (press) {
+    if (press.timer !== null) window.clearTimeout(press.timer);
+    press.endTime = performance.now();
+  }
+  press = null;
   drag.value = null;
   window.removeEventListener("pointermove", onPointerMove);
   window.removeEventListener("pointerup", onPointerUp);
-  window.removeEventListener("pointercancel", cancelDrag);
+  window.removeEventListener("pointercancel", onPointerCancel);
+  window.removeEventListener("blur", stopListening);
   window.removeEventListener("touchmove", blockScroll);
 }
 
@@ -196,18 +217,23 @@ onUnmounted(stopListening);
 </script>
 
 <template>
-  <ul class="flex flex-col gap-1" @click.capture="onClickCapture">
+  <ul
+    class="flex flex-col gap-1"
+    @pointerdown.capture="onPointerDownCapture"
+    @keydown.capture="onKeyDownCapture"
+    @contextmenu.capture="onContextMenuCapture"
+    @click.capture="onClickCapture"
+  >
     <li
       v-for="quest in renderLists.rows"
       :key="store.questKey(quest)"
       :ref="rowElement(store.questKey(quest))"
       :class="rowClass(quest)"
-      @pointerdown="onPointerDown($event, quest)"
-      @contextmenu="onContextMenu"
     >
       <QuestListItem
         :quest="quest"
         :expanded="expandedId === store.questKey(quest)"
+        @press="onPointerDown(quest, $event)"
         @toggle="toggle(store.questKey(quest))"
       />
     </li>
