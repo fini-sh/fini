@@ -10,6 +10,11 @@ pub struct QuestMove {
     pub destination_space_id: String,
     pub destination_number: String,
     pub confirmed: bool,
+    /// Quest document updates for a confirmed local move.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updates: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_history: Option<FocusHistoryEntry>,
 }
 
 /// Device writes that must share one SQL transaction.

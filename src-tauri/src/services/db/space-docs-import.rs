@@ -691,6 +691,27 @@ impl<'a> QuestDocsImport<'a> {
         Ok(())
     }
 
+    pub(super) fn has_version_33_space_docs(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<bool, String> {
+        let source = LoroSpaceDocDataSource::new(self.data_dir)?;
+        let mut format = None;
+        for row in list_old_spaces(conn)? {
+            let doc = Self::read_doc(&self.data_dir.join("spaces").join(&row.id))?;
+            let new = doc.get_map("meta").get("format").is_some();
+            if format.replace(new).is_some_and(|old| old != new) {
+                return Err(
+                    "The space doc formats do not agree. Fini did not change the files.".into(),
+                );
+            }
+            if new {
+                source.space(&row.id)?;
+            }
+        }
+        Ok(format == Some(true))
+    }
+
     pub(super) fn write(&self, conn: &mut SqliteConnection) -> Result<(), String> {
         let record = conn.write_transaction(|conn| {
             super::ensure_database_schema_is_supported(conn)?;

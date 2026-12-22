@@ -440,7 +440,9 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
                         seed.create_docs(files.path())?;
                     }
                 }
-                let migrations = if seed.is_some() {
+                let migrations = if seed.is_some()
+                    && (!reuse || QuestDocsImport::new(path).has_version_33_space_docs(conn)?)
+                {
                     migrations
                 } else {
                     migrations.through_space_docs()

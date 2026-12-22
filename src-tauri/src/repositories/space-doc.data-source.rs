@@ -1,4 +1,5 @@
 use super::db_data_source::QuestMove;
+use super::quest_doc_data_source::QuestEdit;
 use crate::models::{ChannelKind, Quest, QuestOccurrence, Space};
 
 /// The stored space data. Reads include deleted keys; repositories select
@@ -72,14 +73,30 @@ pub trait SpaceDocDataSource: Send + Sync {
     fn update_space(&self, space: &Space) -> Result<(), String>;
     fn delete_space(&self, space_id: &str) -> Result<(), String>;
     fn create_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String>;
+    /// Write quest values from a backup, including a moved deletion record.
     fn write_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String>;
     fn update_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String>;
+    fn write_quest_edit(
+        &self,
+        space: &str,
+        id: &str,
+        edit: &mut QuestEdit<'_>,
+    ) -> Result<(), String>;
     fn delete_quest(&self, space_id: &str, quest_id: &str) -> Result<(), String>;
     fn record_quest_move(
         &self,
         quest_id: &str,
         source: &str,
         destination: &str,
+    ) -> Result<bool, String> {
+        self.record_quest_move_with_edit(quest_id, source, destination, None)
+    }
+    fn record_quest_move_with_edit(
+        &self,
+        quest_id: &str,
+        source: &str,
+        destination: &str,
+        edit: Option<&mut QuestEdit<'_>>,
     ) -> Result<bool, String>;
     fn complete_quest_moves(&self) -> Result<(), String>;
     fn list_quest_moves(&self, space: &str, local_key: &str) -> Result<Vec<QuestMove>, String>;
@@ -245,19 +262,30 @@ impl SpaceDocDataSource for SpaceDocScope {
         self.check(id)?;
         self.source.update_quest(id, quest)
     }
+    fn write_quest_edit(
+        &self,
+        space: &str,
+        id: &str,
+        edit: &mut QuestEdit<'_>,
+    ) -> Result<(), String> {
+        self.check(space)?;
+        self.source.write_quest_edit(space, id, edit)
+    }
     fn delete_quest(&self, id: &str, quest: &str) -> Result<(), String> {
         self.check(id)?;
         self.source.delete_quest(id, quest)
     }
-    fn record_quest_move(
+    fn record_quest_move_with_edit(
         &self,
         quest_id: &str,
         source: &str,
         destination: &str,
+        edit: Option<&mut QuestEdit<'_>>,
     ) -> Result<bool, String> {
         self.check(source)?;
         self.check(destination)?;
-        self.source.record_quest_move(quest_id, source, destination)
+        self.source
+            .record_quest_move_with_edit(quest_id, source, destination, edit)
     }
     fn complete_quest_moves(&self) -> Result<(), String> {
         Err("Quest move recovery requires all spaces.".into())

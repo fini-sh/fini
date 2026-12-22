@@ -154,6 +154,8 @@ impl DbSession for DieselSession<'_> {
             LocalWrite::RecordQuestMove(row) => {
                 let mut moves = self.list_quest_moves()?;
                 if row.confirmed
+                    || !row.updates.is_empty()
+                    || row.focus_history.is_some()
                     || row.source_space_id == row.destination_space_id
                     || row.source_number == row.destination_number
                     || moves.iter().any(|item| {
@@ -167,13 +169,22 @@ impl DbSession for DieselSession<'_> {
                 moves.sort_unstable_by(|a, b| a.quest_id.cmp(&b.quest_id));
                 return self.write_quest_moves(&moves);
             }
-            LocalWrite::UpdateQuestMove(row) => {
+            LocalWrite::UpdateQuestMove(mut row) => {
+                let updates = std::mem::take(&mut row.updates);
+                let focus_history = row.focus_history.take();
+                if focus_history.as_ref().is_some_and(|entry| {
+                    entry.quest_id != row.quest_id || entry.space_id != row.destination_space_id
+                }) {
+                    return Err("The quest move has invalid data.".into());
+                }
                 let mut moves = self.list_quest_moves()?;
                 let item = moves
                     .iter_mut()
                     .find(|item| !item.confirmed && **item == row)
                     .ok_or("The quest move does not match.")?;
                 item.confirmed = true;
+                item.updates = updates;
+                item.focus_history = focus_history;
                 return self.write_quest_moves(&moves);
             }
             LocalWrite::RemoveQuestMove(row) => {
@@ -183,6 +194,9 @@ impl DbSession for DieselSession<'_> {
                     .position(|item| item.confirmed && *item == row)
                     .ok_or("The quest move does not match.")?;
                 moves.remove(index);
+                if let Some(entry) = row.focus_history {
+                    self.write(LocalWrite::FocusHistory(entry))?;
+                }
                 return self.write_quest_moves(&moves);
             }
             LocalWrite::Space(row) => {

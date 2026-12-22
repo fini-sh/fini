@@ -409,6 +409,7 @@ pub fn compare_import(
     mappings: &[BackupSpaceMappingInput],
 ) -> Result<BackupImportPreflight, String> {
     let archive = open_zip(path)?;
+    let selected = archive.selected_quests();
     let local = spaces.list()?;
     let map = space_map(&local, &archive.spaces, mappings)?;
     let required = archive
@@ -420,7 +421,7 @@ pub fn compare_import(
             backup_space_name: space.name.clone(),
         })
         .collect();
-    let conflicts = list_conflicts(quests, &archive, &map)?;
+    let conflicts = list_conflicts(quests, &archive, &selected, &map)?;
     Ok(BackupImportPreflight {
         manifest: archive.manifest,
         required_space_mappings: required,
@@ -472,6 +473,7 @@ pub(crate) fn import_backup_data(
     resolutions: &[BackupConflictResolutionInput],
 ) -> Result<(BackupImportResult, Vec<String>, Vec<NotificationSnooze>), String> {
     let archive = open_zip(path)?;
+    let selected = archive.selected_quests();
     let local_spaces = spaces.list()?;
     let map = space_map(&local_spaces, &archive.spaces, mappings)?;
     if archive
@@ -481,7 +483,7 @@ pub(crate) fn import_backup_data(
     {
         return Err("resolve all backup space mappings before import".to_string());
     }
-    let conflicts = list_conflicts(quests, &archive, &map)?;
+    let conflicts = list_conflicts(quests, &archive, &selected, &map)?;
     let mut choices = HashMap::new();
     for choice in resolutions {
         if !matches!(choice.resolution.as_str(), "local" | "backup") {
@@ -507,26 +509,22 @@ pub(crate) fn import_backup_data(
             .get(&(kind, id))
             .is_some_and(|choice| *choice == "local")
     };
-    let selected = Archive::selected_quests(&archive.quests);
     let mut skipped_moved_ids = HashSet::new();
-    // Reject moved-id restoration before creating spaces or writing archive values.
     for source in &selected {
         let Some(local) = quests.find_stored_record(&source.id)? else {
             continue;
         };
-        if local.moved_to.is_none() {
-            if !keep_local("quest", &source.id) && local.space_id != map[&source.space_id] {
-                return Err("The backup cannot move a quest to a different space.".into());
-            }
-            continue;
-        }
         if keep_local("quest", &source.id) {
-            skipped_moved_ids.insert(source.id.clone());
-        } else if source.moved_to.is_none() {
+            if local.moved_to.is_some() {
+                skipped_moved_ids.insert(source.id.clone());
+            }
+        } else if local.moved_to.is_some() && source.moved_to.is_none() {
             return Err(format!(
                 "cannot restore moved quest {} from a backup; keep the local quest to skip it",
                 source.id
             ));
+        } else if local.space_id != map[&source.space_id] {
+            return Err("The backup cannot move a quest to a different space.".into());
         }
     }
     for source in &archive.spaces {
@@ -545,23 +543,26 @@ pub(crate) fn import_backup_data(
         let mut quest = source.clone();
         quest.space_id = map[&quest.space_id].clone();
         quests.import_quest(&quest)?;
-        imported_ids.insert(quest.id.clone());
+        if quest.moved_to.is_none() {
+            imported_ids.insert(quest.id);
+        }
     }
     let mut imported_marks = 0;
     for (space_id, mark) in &archive.marks {
-        if !selected
+        let Some(source) = selected
             .iter()
-            .any(|quest| quest.id == mark.quest_id && &quest.space_id == space_id)
-            || skipped_moved_ids.contains(&mark.quest_id)
+            .find(|quest| quest.id == mark.quest_id && &quest.space_id == space_id)
+        else {
+            continue;
+        };
+        if skipped_moved_ids.contains(&mark.quest_id)
+            || (source.moved_to.is_some() && keep_local("quest", &mark.quest_id))
             || keep_local("quest_occurrence", &mark.sync_id())
         {
             continue;
         }
         quests.import_occurrence(mark)?;
-        if selected
-            .iter()
-            .any(|quest| quest.id == mark.quest_id && quest.moved_to.is_none())
-        {
+        if source.moved_to.is_none() {
             imported_marks += 1;
         }
     }
@@ -618,10 +619,7 @@ pub(crate) fn import_backup_data(
         BackupImportResult {
             imported: true,
             spaces: archive.spaces.len(),
-            quests: selected
-                .iter()
-                .filter(|quest| imported_ids.contains(&quest.id) && quest.moved_to.is_none())
-                .count(),
+            quests: imported_ids.len(),
             quest_occurrences: imported_marks,
         },
         reminder_quest_ids,
@@ -816,9 +814,9 @@ impl Archive {
         })
     }
 
-    fn selected_quests(quests: &[Quest]) -> Vec<Quest> {
+    fn selected_quests(&self) -> Vec<Quest> {
         let mut selected = BTreeMap::<String, Quest>::new();
-        for quest in quests {
+        for quest in &self.quests {
             if selected.get(&quest.id).is_none_or(|old| {
                 (
                     quest.moved_to.is_none(),
@@ -1129,11 +1127,11 @@ fn space_map(
 fn list_conflicts(
     quests: &QuestRepository,
     archive: &Archive,
+    selected: &[Quest],
     map: &HashMap<String, String>,
 ) -> Result<Vec<BackupConflict>, String> {
     let mut result = Vec::new();
-    let selected = Archive::selected_quests(&archive.quests);
-    for source in &selected {
+    for source in selected {
         let Some(destination) = map.get(&source.space_id) else {
             continue;
         };
@@ -1157,14 +1155,21 @@ fn list_conflicts(
         }
     }
     for (space, backup) in &archive.marks {
-        if !selected
+        let Some(source) = selected
             .iter()
-            .any(|quest| quest.id == backup.quest_id && &quest.space_id == space)
-            || !map.contains_key(space)
-        {
+            .find(|quest| quest.id == backup.quest_id && &quest.space_id == space)
+        else {
+            continue;
+        };
+        if !map.contains_key(space) {
             continue;
         }
-        if let Some(local) = quests.find_occurrence(&backup.quest_id, &backup.period_key)? {
+        let local = if source.moved_to.is_some() {
+            quests.find_archive_occurrence(&backup.quest_id, &backup.period_key)?
+        } else {
+            quests.find_occurrence(&backup.quest_id, &backup.period_key)?
+        };
+        if let Some(local) = local {
             if local != *backup {
                 result.push(BackupConflict {
                     entity_type: "quest_occurrence".to_string(),

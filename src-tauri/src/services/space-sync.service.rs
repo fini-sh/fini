@@ -1608,14 +1608,11 @@ impl SpaceSyncService {
             drop(sessions);
             self.wake_after(COMPARE_INTERVAL);
         }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
         let mut comparisons = Vec::new();
         let settled = self
             .edited_at
             .lock()
-            .map_err(|e| e.to_string())?
+            .map_err(|error| first_error.clone().unwrap_or_else(|| error.to_string()))?
             .is_none_or(|at| at.elapsed() >= EDIT_SETTLE);
         if !settled {
             let remaining = self
@@ -1634,15 +1631,32 @@ impl SpaceSyncService {
             if !requested || !self.has_any_session(&peer) {
                 continue;
             }
+            let spaces = match self.mappings.active(&peer) {
+                Ok(spaces) => spaces,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
             let mut sent_vectors = 0;
-            for space in self.mappings.active(&peer)? {
-                self.send_vector(&peer, &space)?;
-                sent_vectors += 1;
+            for space in spaces {
+                if blocked.contains(&space) {
+                    continue;
+                }
+                match self.send_vector(&peer, &space) {
+                    Ok(()) => sent_vectors += 1,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
             }
             comparisons.push(SpaceSyncPeerComparison {
                 peer_device_id: peer,
                 sent_vectors,
             });
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(SpaceSyncComparison {
             peers: comparisons,

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::schema::focus_history;
 
-#[derive(Queryable, Selectable, Serialize, Deserialize, Clone)]
+#[derive(Queryable, Selectable, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[diesel(table_name = focus_history)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub struct FocusHistoryEntry {

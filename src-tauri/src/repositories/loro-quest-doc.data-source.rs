@@ -1,5 +1,6 @@
+use super::quest_doc_data_source::QuestEdit;
 use super::{LoroSpaceDocDataSource, QuestDocDataSource};
-use crate::models::{Quest, QuestOccurrence};
+use crate::models::{FocusHistoryEntry, Quest, QuestOccurrence};
 use loro::{ExportMode, Frontiers, LoroDoc, ID};
 use std::{
     collections::BTreeMap,
@@ -104,6 +105,14 @@ impl LoroQuestDocDataSource {
         Ok(days)
     }
 
+    fn write_day(doc: &LoroDoc, day: &QuestOccurrence) -> Result<(), String> {
+        let map = doc
+            .get_map("occurrences")
+            .ensure_mergeable_map(&format!("{}/{}", day.quest_id, day.period_key))
+            .map_err(|e| e.to_string())?;
+        LoroSpaceDocDataSource::write_occurrence(&map, day)
+    }
+
     fn publish(&self, id: &str, bytes: &[u8]) -> Result<(), String> {
         let path = self.path(id)?;
         fs::create_dir_all(path.join("updates")).map_err(|e| e.to_string())?;
@@ -171,18 +180,53 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
             LoroSpaceDocDataSource::write_quest(&doc.get_map("quest"), quest)
         })
     }
+    fn quest_edit(
+        &self,
+        id: &str,
+        space: &str,
+        edit: &mut QuestEdit<'_>,
+    ) -> Result<(Vec<u8>, Option<FocusHistoryEntry>), String> {
+        let _lock = self.lock.lock().map_err(|e| e.to_string())?;
+        let doc = self.read(id, false)?;
+        let before = doc.oplog_vv();
+        if doc.is_shallow()
+            || doc
+                .export_pending_updates()
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            return Err("quest document contents are incomplete".into());
+        }
+        let (quest, days) = Self::read_contents(&doc, id, space)?;
+        let (change, focus_history) = edit(&quest, &days)?;
+        if change.quest_row_changed && change.quest != quest {
+            LoroSpaceDocDataSource::write_quest(&doc.get_map("quest"), &change.quest)?;
+        }
+        for day in &change.occurrences {
+            Self::write_day(&doc, day)?;
+        }
+        for day in &change.removed_occurrences {
+            doc.get_map("occurrences")
+                .delete(&format!("{id}/{day}"))
+                .map_err(|e| e.to_string())?;
+        }
+        Self::read_contents(&doc, id, space)?;
+        doc.set_next_commit_message(&uuid::Uuid::new_v4().to_string());
+        doc.commit();
+        if doc.oplog_vv() == before {
+            return Ok((Vec::new(), focus_history));
+        }
+        let updates = doc
+            .export(ExportMode::updates(&before))
+            .map_err(|e| e.to_string())?;
+        Ok((updates, focus_history))
+    }
     fn occurrences(&self, id: &str) -> Result<Vec<QuestOccurrence>, String> {
         let _lock = self.lock.lock().map_err(|e| e.to_string())?;
         Self::read_occurrences(&self.read(id, false)?, id)
     }
     fn write_occurrence(&self, day: &QuestOccurrence) -> Result<(), String> {
-        self.update(&day.quest_id, false, |doc| {
-            let map = doc
-                .get_map("occurrences")
-                .ensure_mergeable_map(&format!("{}/{}", day.quest_id, day.period_key))
-                .map_err(|e| e.to_string())?;
-            LoroSpaceDocDataSource::write_occurrence(&map, day)
-        })
+        self.update(&day.quest_id, false, |doc| Self::write_day(doc, day))
     }
     fn delete_occurrence(&self, id: &str, day: &str) -> Result<(), String> {
         self.update(id, false, |doc| {
