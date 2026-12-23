@@ -4,9 +4,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -80,11 +82,11 @@ class SessionCommandsTests(unittest.TestCase):
             return json.loads(registry.dispatch(name, args, scope=self.manager.scope_key, task_id="task",
                                                 session_id=sid, conversation_id="conversation", user_task=None))
 
-        plugin._notes["runtime-tool"] = "old note"
+        self.assertIn("No quest is linked", plugin._context("runtime-tool")["context"])
         with patch.dict(os.environ, {"HERMES_SESSION_ID": "wrong-parent"}):
             linked = tool("fini_link", {"quest_id": self.quest})
         self.assertEqual((linked["agent"], linked["session_id"], linked["changed"]), ("hermes", "runtime-tool", True))
-        self.assertEqual(plugin._notes, {})
+        self.assertIn("Quests linked to this session:", plugin._context("runtime-tool")["context"])
         self.assertEqual(tool("fini_relations", {})["quests"][0]["quest_id"], self.quest)
         explicit = tool("fini_link", {"quest_id": self.quest, "agent": "claude",
                                       "session_id": "12345678-1234-1234-1234-123456789abc"})
@@ -92,8 +94,73 @@ class SessionCommandsTests(unittest.TestCase):
         self.assertEqual({group["agent"] for group in tool("fini_relations", {"quest_id": self.quest})["agents"]},
                          {"hermes", "claude"})
         self.assertTrue(tool("fini_unlink", {"quest_id": self.quest})["changed"])
+        self.assertIn("No quest is linked", plugin._context("runtime-tool")["context"])
         self.assertIn("error", tool("fini_link", {"quest_id": self.quest}, ""))
         self.assertIn("error", tool("fini_link", {"quest_id": self.quest, "agent": "claude"}))
+
+    def test_context_after_cli_failure(self):
+        node = shutil.which("node")
+        self.assertIsNotNone(node)
+        bin_path = self.home / "node-only"
+        bin_path.mkdir()
+        (bin_path / "node").symlink_to(node)
+        with patch.dict(os.environ, {"PATH": str(bin_path)}):
+            self.assertIsNone(plugin._context("runtime-failure"))
+        self.assertIn("Top 5 active quests", plugin._context("runtime-failure")["context"])
+
+    def test_context_after_separate_writer(self):
+        sid = "runtime-writer"
+        self.assertIn("No quest is linked", plugin._context(sid)["context"])
+
+        def write(command):
+            result = subprocess.run(
+                ["node", "--disable-warning=ExperimentalWarning", str(plugin.CORE)],
+                input=json.dumps({"command": command, "raw_args": self.quest,
+                                  "current": {"agent": "hermes", "session_id": sid}}),
+                capture_output=True, text=True, check=True, timeout=20,
+            )
+            self.assertTrue(json.loads(result.stdout)["changed"])
+
+        write("fini-agent:link")
+        self.assertEqual(self.call("relations", sid=sid)["quests"][0]["quest_id"], self.quest)
+        self.assertIn("Quests linked to this session:", plugin._context(sid)["context"])
+        subprocess.run(["fini", "quest", "update", "--id", self.quest,
+                        "--title", "Changed title", "--json"], capture_output=True, check=True, timeout=20)
+        self.assertIn("Changed title", plugin._context(sid)["context"])
+        write("fini-agent:unlink")
+        self.assertEqual(self.call("relations", sid=sid)["quests"], [])
+        self.assertIn("No quest is linked", plugin._context(sid)["context"])
+
+    def test_context_read_during_link(self):
+        from tools.registry import registry
+
+        read = Event()
+        release = Event()
+        call = plugin._call
+        sid = "runtime-read"
+
+        def pause(command, args, session_id=None):
+            result = call(command, args, session_id)
+            if command == "fini-agent:context" and session_id == sid:
+                read.set()
+                self.assertTrue(release.wait(10))
+            return result
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with patch.object(plugin, "_call", side_effect=pause):
+                future = pool.submit(plugin._context, sid)
+                try:
+                    self.assertTrue(read.wait(10))
+                    result = json.loads(registry.dispatch(
+                        "fini_link", {"quest_id": self.quest, "agent": "hermes", "session_id": sid},
+                        scope=self.manager.scope_key, session_id="runtime-writer",
+                    ))
+                    self.assertTrue(result["changed"])
+                    self.assertEqual(self.call("relations", sid=sid)["quests"][0]["quest_id"], self.quest)
+                finally:
+                    release.set()
+                self.assertIn("No quest is linked", future.result(timeout=10)["context"])
+        self.assertIn("Quests linked to this session:", plugin._context(sid)["context"])
 
     def test_failures_have_no_environment_identity_fallback(self):
         with patch.dict(os.environ, {"HERMES_SESSION_ID": "wrong-parent"}):

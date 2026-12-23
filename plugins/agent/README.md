@@ -93,8 +93,8 @@ a session without a quest also tells the model to suggest one quest, one time. O
 
 - Claude Code: the note comes at session start and after each link change. The plugin keeps the last
   note of each session in its plugin store and does not add the same note again on a resume or a reload.
-- Hermes: a `pre_llm_call` hook adds the note to each turn. The plugin keeps it for each session
-  and reads it again after a link change.
+- Hermes: a `pre_llm_call` hook reads the current links and Fini quests for each turn and adds the note.
+  A failed read adds no note. The next turn reads the data again.
 
 ## Storage
 

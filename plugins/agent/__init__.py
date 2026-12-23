@@ -74,23 +74,12 @@ def _transport(payload):
                 process.wait()
 
 
-# The quest note per session. A Fini command clears it, so the next turn reads it again.
-_notes = {}
-
-
-def _command(command, raw_args, session_id=None):
-    result = _call(command, raw_args, session_id)
-    _notes.clear()
-    return result
-
-
 def _context(session_id=None, **_):
     if not session_id:
         return None
-    if session_id not in _notes:
-        result = json.loads(_call("fini-agent:context", "", session_id))
-        _notes[session_id] = result.get("text") or ""
-    return {"context": _notes[session_id]} if _notes[session_id] else None
+    result = json.loads(_call("fini-agent:context", "", session_id))
+    text = result.get("text")
+    return {"context": text} if text else None
 
 
 # Model tools. Hermes gives the handler the current session_id at dispatch;
@@ -115,10 +104,7 @@ _TOOLS = (
 def _tool(command, args, session_id=None, **_):
     # Only the schema fields go to the core; the session ID comes from Hermes.
     fields = args if isinstance(args, dict) else {}
-    result = _call(command, {key: fields[key] for key in ("quest_id", "agent", "session_id", "primary") if key in fields}, session_id)
-    if command != "fini-agent:relations":
-        _notes.clear()
-    return result
+    return _call(command, {key: fields[key] for key in ("quest_id", "agent", "session_id", "primary") if key in fields}, session_id)
 
 
 def register(ctx):
@@ -138,7 +124,7 @@ def register(ctx):
         )
     for name in ("link", "unlink", "relations"):
         ctx.register_command(
-            f"fini-agent:{name}", partial(_command, f"fini-agent:{name}"),
+            f"fini-agent:{name}", partial(_call, f"fini-agent:{name}"),
             description=f"Fini quest-session {name} (local only).",
             args_hint="[quest-id] [--primary] [--agent NAME --session ID]", argument_mode="text",
         )
