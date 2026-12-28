@@ -3,6 +3,8 @@
 The ownership, storage and backup contracts for Fini data. Repository
 composition and SQLite access are in [`db.md`](../db.md). Model and storage
 conversion rules are in [`code-design.md`](code-design.md#objects-own-their-state-and-their-behavior).
+The reasons for separate quest documents are in
+[ADR-0015](../adr/0015-separate-quest-documents.md).
 
 ## Local-first boundary
 
@@ -12,37 +14,43 @@ preserves local data ownership.
 
 ## Data ownership
 
-- Loro owns shared space metadata, quests and occurrence marks. SQLite owns
-  device data: space membership and order, reminders, snoozes, Focus history,
-  settings, pairs, channels and mappings. SpaceSync shares only document data.
-  A backup can carry selected device data, as defined in "Backups" below.
-- Repositories own operations that change both stores. Document edits become
-  durable before the device rows change in one SQLite transaction.
+- Loro holds space metadata and quest content. Each quest has its own `LoroDoc`,
+  which also holds its occurrence marks. SQLite owns current quest placement.
+  Old space documents can contain quest references, but those references do not
+  control placement. SQLite also holds space order, reminders, snoozes, Focus
+  history, settings, pairs, channels and mappings.
+- Upgrade the previous quest format in place. Keep current quest data and
+  references. The previous native edit history does not have to transfer.
+  Keep the source files as described in [Cutover](#cutover).
+- Repositories own writes that change documents and local rows. A repository
+  can commit native snapshots and local rows in one SQLite transaction. A read
+  that needs both uses the same SQLite read transaction.
 - Reads keep device rows when the loaded documents do not contain their quest.
   Another process can have written data that this cache has not read yet.
   Explicit deletion and purge own cleanup; reads do not repair storage.
 
-A soft-deleted quest is still stored. Keep its reminders, focus history and day
-marks until purge. Cancel notifications and snoozes when the selected identity
-is deleted or absent. A surviving selected live copy remains eligible for its
-reminders. Keep device rows while any stored copy of that quest id remains in
-any space, including a deleted copy.
+A soft-deleted quest keeps its placement and occurrence marks until purge.
+Cancel notifications for a deleted or absent quest. Keep local rows for a
+stored quest unless the operation that owns those rows removes them.
 Unavailable document data is not proof that a quest was deleted. Keep local
 rows and existing timers when a failed read prevents complete selection.
-Cancel notifications only when a complete read establishes that the selected
-identity is deleted, absent or not eligible. There is no outbox or cross-store
-transaction.
+Cancel notifications only when a complete read shows that the quest is deleted,
+absent, or not eligible.
 
 ## Per-document storage
 
 ```text
 <data dir>/
-  fini.db                         device data and local space membership/order
+  fini.db                         local rows, quest placement, native snapshots
   spaces/
     <space-id>/
       snapshot.bin                full Loro snapshot, with history
       updates/
         <peer-id>-<n>.bin          durable updates
+  quests/
+    <quest-id>/
+      updates/
+        <uuid>.bin                durable quest updates
 ```
 
 The data directory is the parent of the resolved database path, including a
@@ -56,26 +64,26 @@ load when an operation needs them and stay loaded while the app runs. The
 adapter owns the loading state and error of each space. A read of one space
 does not require an unrelated space to load. A failed read remains an error
 until starting again succeeds; it is not an empty document or a deleted space.
-Mergeable quest and occurrence containers let
-independent migrations merge the same identities. Descriptions use child
-`LoroText` containers. Full snapshots keep history; shallow snapshots are deferred.
+[`LoroQuestDocDataSource`](../../src-tauri/src/repositories/loro-quest-doc.data-source.rs)
+reads each quest document when an operation needs it. It holds quest content
+and occurrence marks separately from the space document. Descriptions use
+child `LoroText` containers. Full snapshots keep history; shallow snapshots
+are deferred.
 
-An update becomes visible to other writers through a disk flush and atomic
-rename. A successful write means the update is durable. After a failed write,
-the data source reads durable state before the next operation.
-Only the app writes full snapshots. Keep update bytes with pending dependencies:
-a snapshot alone does not contain those operations.
+Read native files only when the SQLite snapshot column is null. After a write
+stores a snapshot there, that snapshot is the current document. Such a write
+does not change the old files. A failed SQLite commit does not publish the new
+snapshot. Where a write still uses files, a disk flush and rename publish the
+file; a SQLite rollback cannot undo that file write.
 
-The CLI is a document writer, not a sync peer. It writes durable updates without
-running sessions. The app imports complete update files and publishes the same
-domain facts as for app writes and peer imports. This keeps CLI changes eligible
-for sync and local reminder processing.
+The CLI uses the same repositories to write documents. It does not run sync
+sessions. CLI changes are part of the current state that SpaceSync compares.
 
 ## Spaces
 
-`SpaceRepository` combines shared space metadata from Loro with local SQLite
-membership and `item_order`. A space name and `created_at` belong to its space
-doc. Membership and display order belong to this device. A space list requires
+`SpaceRepository` combines shared space metadata from Loro with SQLite
+placement and `item_order`. A space name and `created_at` belong to its space
+document. Placement and display order belong to this device. A space list requires
 all included documents; an unavailable document makes the read fail. A separate
 local membership list keeps every space available for selection, with its
 loading state or error. Show a name only after its document loads. Reads keep
@@ -89,25 +97,30 @@ Settings owns the space-management UI. Pair mappings are described in
 
 ## Moves, copies, and local space deletion
 
-A move to another space creates a new quest id in the destination. Its
-occurrence marks use that new id. The source keeps a deletion record with a
-reference to the destination. This record prevents an older copy or backup
-from restoring the moved-away identity. Recently deleted does not show it.
+A move changes the quest's one placement row. It keeps the Focus history
+entries and changes their space ID in the same SQLite write transaction.
+The move keeps the quest ID, quest document bytes, occurrence keys, and
+reminders. It does not write to the source or destination document. A copy
+gets a different ID.
 
-Each device remaps its own reminders and Focus history when the complete move
-destination is available. If the destination is missing, keep the old local
-rows. Move chains must reach a destination without returning to an earlier id.
-Cancel old notifications before scheduling the destination's eligible reminders.
-A move is not a transaction across documents or across Loro and SQLite.
+The move checks the source, destination, and move permission inside one SQLite
+write transaction. It commits there or returns an error. There is no queue,
+saved approval, or replay at startup for new moves.
 
-For a list, select one stored copy per quest id in the requested spaces before
-applying the other read filters. An empty space filter means all local spaces.
-A selected-space view uses its own copy without reading unrelated spaces.
-A moved-away deletion record has priority over other copies of its source id
-in that scope. Otherwise, prefer a live copy, then the bytewise-smallest
-`space_id` for equal deletion state. Read occurrence marks and field history
-from that selected copy. Selection keeps the other copies unchanged; it is not
-a repair write.
+Only an eligible new local quest can move. An active mapping on either space
+prevents the move. Once a quest is offered in a vector or update, it cannot
+move, even if the send fails or the mapping later ends. Migrated or imported
+quests cannot move. Shared moves are refused until authority and destination
+access can be confirmed in the same operation.
+
+After a move, send future quest content only to peers allowed to read the
+destination. A source-space reference does not grant access to that content.
+Previously received data remains on the receiving device.
+
+Lists select quests by their placement in the requested spaces before applying
+other filters. An empty space filter means all local spaces. A selected-space
+view does not read unrelated spaces. A historical `moved_to` record stays
+deleted. Startup can repair its old local references; it does not replay a move.
 
 A view shows complete results for its requested spaces. While an included
 space loads, show loading rather than an empty or partial list. If an included
@@ -115,23 +128,24 @@ space cannot load, show an error with a Start again button. A view of a healthy 
 usable when another space fails. The all-spaces view requires every included
 space. A failed document does not remove its local membership or durable files.
 
-A space delete removes its document and quests on this device only. It stops
-local mappings and removes local membership. Other devices keep their copies.
-Quests do not move to Personal. An absent space folder is not enough for a
-read to remove its local row or mappings. Explicit space deletion owns
-these writes. Other I/O errors remain errors.
+Deleting a custom space removes its placements and related local rows, ends
+its active mappings, and removes the space row in one SQLite transaction.
+Fini removes native space files after commit. A file cleanup error does not
+undo the committed deletion. Other devices keep their copies. Quests do not
+move to Personal. A read does not remove a row or mapping if files are absent.
 
 ## Command scope
 
 Quest and reminder commands can carry a top-level `spaceId` for the source
 of an existing quest. A selected-space operation reads and changes that
 source without requiring unrelated documents. Omitted scope uses all local
-spaces and must report an unavailable source as an error. Copy selection
-uses the requested scope before other filters.
+spaces and must report an unavailable source as an error. Quest selection uses
+placement and the requested scope before other filters.
 
 The source is separate from `input.space_id` in a quest update, which names
-the move destination. Manual ranking uses the view scope: one space in a
-selected view, all spaces in the all-spaces view. Source information stays
+the move destination. Submit a move separately from a content edit or rank
+change. Manual ranking uses the view scope: one space in a selected view,
+all spaces in the all-spaces view. Source information stays
 with the native change notification through reminder processing; an ID alone
 does not require a new global read after a scoped write.
 
@@ -139,6 +153,34 @@ does not require a new global read after a scoped write.
 reports unloaded, loading, ready or failed state and keeps failed entries
 selectable. `space_start` starts only the named source again and reports its
 actual result. Neither status nor starting again deletes data or invents a name.
+
+## Peer updates
+
+SpaceSync uses typed version 4 vectors and update payloads. Network sync
+sessions use `fini/sync/12`. Both data types carry the space ID, current space
+metadata, and removal marks. Each quest
+entry carries its ID, quest number, and either a version vector or native
+snapshot. SQLite placement selects the entries. The payload does not include
+the old space document, its membership references, or its history. Older
+session or payload formats are not compatible.
+
+Before sending a vector or update, Fini checks current state and peer access.
+The receiver checks the active mapping, channel, and pinned peer key again in
+the SQLite write transaction. It checks quest IDs, quest numbers, and current
+placement. An accepted update commits its snapshots, placements, metadata,
+and removal changes together. Comparing current state needs no move replay.
+
+A receiver accepts a removal only if it has a share record for that quest ID,
+space ID, and quest number. An unseen removal creates neither a share record
+nor a removal mark. It does not block unrelated quest edits in the payload.
+A receiver that has stored a removal mark does not restore the quest from an
+older snapshot.
+
+If a receiver first ignores a removal and then accepts an older snapshot, the
+quest can appear until the next successful comparison with a peer that still
+has the removal mark. That comparison can send the mark again. A receiver
+that never accepts the quest need not store the mark or have an identical
+vector. This is a limit of the current design, not an approved user experience.
 
 ## Backups
 
@@ -148,7 +190,7 @@ A backup is a local ZIP file, not a clone of the live database.
 
 ### Archive contents
 
-Current exports use `fini-backup` format 4:
+Current exports use `fini-backup` format 6:
 
 ```text
 backup.zip
@@ -159,14 +201,15 @@ backup.zip
       snapshot.bin
 ```
 
-Each selected space has one full Loro snapshot, with history. It includes
-stored quests, soft-deleted quests, moved-away deletion records and occurrence
-marks. Export fails if a document has unreadable records or pending dependency
+Each selected space entry contains current space metadata and native snapshots
+for the quests placed there. The quest snapshots include soft-deleted quests,
+historical moved-away records, and occurrence marks.
+Export fails if a document has unreadable records or pending dependency
 updates that its snapshot would omit.
 
-The manifest and archived space rows use metadata from the captured document
-snapshot. A concurrent rename cannot make these copies disagree. Space order
-comes from the device read; it is not part of the shared document.
+One SQLite read supplies placement, snapshots, and local rows. The manifest
+and archived space rows use the captured metadata. Space order comes from the
+device read; it is not part of the shared document.
 
 The backup carries selected space membership and order, reminders, Focus history
 and snoozes. Local rows must refer to quests and reminders in the archive.
@@ -175,10 +218,10 @@ pairs, channels and sync mappings stay outside the backup. Imported device data
 remains local; SpaceSync does not share it.
 
 The manifest identifies the format and selected spaces and counts their stored
-records. Counts include deleted quests, moved-away records and repeated ids
-across documents. They are archive counts, not UI list counts.
+records. Counts include deleted quests and moved-away records. They are archive
+counts, not UI list counts. A version 6 archive cannot repeat a quest ID.
 
-Import accepts format 3 through a separate historical SQLite reader. It does
+Import also accepts formats 3, 4, and 5 through the earlier readers. It does
 not run live database migrations on an archive. Other versions are rejected.
 Validation rejects unsafe or duplicate ZIP entries, missing or undeclared
 files, invalid snapshots, and incorrect counts or references. Inspection uses
@@ -196,8 +239,7 @@ needs either creation with its backup id or mapping to an existing local space.
 This mapping does not combine local spaces.
 
 Quest and occurrence conflicts have separate local-or-backup choices. Import
-uses the same copy selection as reads and takes marks from that selected space.
-It keeps moved-away records and rejects restoration of a moved source id.
+keeps moved-away records and rejects restoration of a moved source ID.
 
 Import writes values as new document edits through repositories, so imported
 changes can sync. It does not replace live documents with archived snapshots.
@@ -232,6 +274,13 @@ Device data stays in SQLite. Keep the old synced tables unchanged and unused
 for one release; remove them in a separate next-release change. Historical
 backups use their own reader. A downgrade after cutover is not supported.
 
+The quest document conversion separates quest content from each old space
+document and keeps the old files. It keeps quest IDs, current values,
+occurrence keys, and device references. It does not copy native edit history.
+If two old spaces contain the same quest ID, startup stops without selecting
+one copy or changing the source files. The conversion uses the existing
+[migration history](../db.md#migration-33).
+
 Interrupted installation or migration requires a durable ownership record for
 that database and migration. New installations retain the original space seed
 values in that record, so recovery repeats the same logical initialization.
@@ -244,7 +293,6 @@ This recovery boundary is not a transaction across SQLite and document files.
 Directory flush is Unix-only. Checked rename does not provide an atomic
 no-replace guarantee against another writer.
 
-Independent upgrades keep the ordinary Loro merge behavior. There is no
-pre-upgrade sync requirement or timestamp-based first-merge rule. Descriptions
-use separate child texts before their first merge; this design does not add a
-special merge for edits made during that period.
+Close older app and CLI processes before conversion. The new sync format
+requires compatible versions on both devices. The file conversion does not
+add a rule for merging legacy edits after the upgrade.

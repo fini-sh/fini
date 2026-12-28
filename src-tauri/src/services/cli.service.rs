@@ -4,7 +4,7 @@ use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand};
 use serde_json::{json, Value};
 
 use crate::models::{
-    CreateQuestInput, CreateReminderInput, CreateSpaceInput, Deleted, EditScope, ListQuestsInput,
+    CreateQuestInput, CreateReminderInput, CreateSpaceInput, Deleted, ListQuestsInput,
     QuestPlacement, QuestUpdatePatch, UpdateQuestInput, UpdateSpaceInput,
 };
 use crate::repositories::quest_repository::QuestChange;
@@ -760,17 +760,27 @@ fn normalize_repeat_alias(value: &str) -> String {
 
 fn update_quest(ctx: &CliContext, args: QuestUpdateArgs) -> CliResult<Value> {
     let placement = args.placement();
-    if let Some(placement) = &placement {
-        ctx.quests
-            .is_placement_valid(&args.id, placement)
-            .map_err(CliError::from_string)?;
+    if args.space_id.is_some()
+        && (placement.is_some() || args.set_focus || args.trigger_reminder_focus)
+    {
+        return Err(CliError::runtime(
+            "Move the quest and change its data separately.",
+        ));
     }
+
+    let trigger = if args.trigger_reminder_focus {
+        Some("reminder")
+    } else if args.set_focus || args.status.as_deref() == Some("active") {
+        Some("manual")
+    } else {
+        None
+    };
     let patch = QuestUpdatePatch {
         input: UpdateQuestInput {
             space_id: args.space_id,
             title: args.title,
             description: None,
-            status: args.status.clone(),
+            status: args.status,
             energy: args.energy.as_deref().map(|value| {
                 crate::models::parse_energy_name(value).expect("clap restricts energy")
             }),
@@ -794,35 +804,9 @@ fn update_quest(ctx: &CliContext, args: QuestUpdateArgs) -> CliResult<Value> {
     };
     let change = ctx
         .quests
-        .update(&args.id, patch, EditScope::All, None, None)
+        .update_with_reminders(&args.id, patch, trigger, placement.as_ref())
         .map_err(CliError::from_string)?;
-    // These are separate durable edits, not one SQLite transaction over a space doc.
-    // Update reminders before any later operation that can fail.
-    update_reminders(ctx, &change.quest.id)?;
-    if args.trigger_reminder_focus {
-        ctx.quests
-            .record_focus_history(&change.quest.id, &change.quest.space_id, "reminder", None)
-            .map_err(CliError::from_string)?;
-    } else if args.set_focus
-        || args.status.as_deref() == Some("active")
-        || change.restore_should_focus
-    {
-        ctx.quests
-            .record_focus_history(&change.quest.id, &change.quest.space_id, "manual", None)
-            .map_err(CliError::from_string)?;
-    }
-    let mut quest = change.quest;
-    if let Some(placement) = &placement {
-        ctx.quests
-            .move_quest(&quest.id, placement)
-            .map_err(CliError::from_string)?;
-        quest.order_rank = ctx
-            .quests
-            .get(&quest.id)
-            .map_err(CliError::from_string)?
-            .order_rank;
-    }
-    to_json(quest)
+    to_json(change.quest)
 }
 
 impl QuestUpdateArgs {

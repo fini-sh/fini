@@ -529,7 +529,10 @@ pub mod iroh_link {
     /// quest's `order_rank` is a rank key (text), not a decimal. Version 7:
     /// space version vectors and Loro updates replace entity events. Version 8:
     /// updates travel in chunks; sync permission stays local to each device.
-    pub const SYNC_ALPN: &[u8] = b"fini/sync/8";
+    /// Version 10 sends and accepts the first-sharing device separately from quest data.
+    /// Version 11 includes quest removal marks in space vectors and updates.
+    /// Version 12 uses version 32 space and quest IDs for migrated quest numbers.
+    pub const SYNC_ALPN: &[u8] = b"fini/sync/12";
 
     /// An empty frame: the dialer's first write, so that the acceptor sees the
     /// stream before the first real frame. Not a message; `recv` skips it.
@@ -874,6 +877,11 @@ pub enum PeerFrame {
         offset: usize,
         total_len: usize,
     },
+    #[serde(rename = "quest_device")]
+    QuestDevice {
+        device: crate::repositories::space_doc_data_source::QuestDevice,
+        accepted: bool,
+    },
     #[serde(rename = "space_mapping_update")]
     SpaceMappingUpdate {
         mapped_space_ids: Vec<String>,
@@ -921,6 +929,70 @@ impl PeerFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sync_requires_the_same_protocol_version() {
+        use iroh::endpoint::{
+            presets, ConnectError, ConnectingError, ConnectionError, TransportErrorCode,
+        };
+        use iroh::{Endpoint, RelayMode};
+        use iroh_link::{PEER_ALPN, SYNC_ALPN};
+        use std::{net::SocketAddr, time::Duration};
+
+        const OLD_SYNC: &[u8] = b"fini/sync/11";
+        let bind = |sync: &[u8]| {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![PEER_ALPN.to_vec(), sync.to_vec()])
+                .clear_ip_transports()
+                .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .unwrap()
+                .bind()
+        };
+        let old = bind(OLD_SYNC).await.unwrap();
+        let new = bind(SYNC_ALPN).await.unwrap();
+        let client = bind(SYNC_ALPN).await.unwrap();
+        let serve = |endpoint: Endpoint| {
+            tokio::spawn(async move {
+                let mut connections = Vec::new();
+                while let Some(incoming) = endpoint.accept().await {
+                    if let Ok(connection) = incoming.await {
+                        connections.push(connection);
+                    }
+                }
+            })
+        };
+        let old_task = serve(old.clone());
+        let new_task = serve(new.clone());
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for (server, sync) in [(&old, SYNC_ALPN), (&new, OLD_SYNC)] {
+                let Err(error) = client.connect(server.addr(), sync).await else {
+                    panic!("The server accepted a different sync protocol.");
+                };
+                let source = match error {
+                    ConnectError::Connecting {
+                        source: ConnectingError::ConnectionError { source, .. },
+                        ..
+                    }
+                    | ConnectError::Connection { source, .. } => source,
+                    _ => panic!("The connection failed before the protocol check: {error}"),
+                };
+                assert!(matches!(source, ConnectionError::ConnectionClosed(close)
+                    if close.error_code == TransportErrorCode::crypto(0x78)));
+            }
+            let sync = client.connect(new.addr(), SYNC_ALPN).await.unwrap();
+            assert_eq!(sync.alpn(), SYNC_ALPN);
+            let peer = old.connect(new.addr(), PEER_ALPN).await.unwrap();
+            assert_eq!(peer.alpn(), PEER_ALPN);
+        })
+        .await
+        .unwrap();
+
+        tokio::join!(client.close(), old.close(), new.close());
+        old_task.await.unwrap();
+        new_task.await.unwrap();
+    }
 
     /// ADR-0014 D5: causal edits win; simultaneous edits use Lamport time,
     /// then the higher Loro peer id. Wall-clock time and event ids are absent.

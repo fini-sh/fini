@@ -806,11 +806,16 @@ mod tests {
         assert_eq!(rows[0].trigger, "restore");
     }
 
-    // ADR-0014 D2 replaces delete/upsert events with two durable doc edits.
     #[test]
-    fn moving_quest_between_spaces_keeps_a_deleted_source_and_a_live_destination() {
+    fn moving_a_quest_keeps_its_occurrence_marks() {
         let f = Fixture::new();
-        let quest = f.create_quest("space-move-events", 2, "2026-04-01T00:00:00Z", None, None);
+        let quest = f.create_repeating(&day(-2), DAILY, None);
+        f.quests.complete(&quest.id, None).unwrap();
+        let marks = f.docs.list_occurrences("1").unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].quest_id, quest.id);
+        assert_eq!(marks[0].period_key, quest.due.as_deref().unwrap());
+        assert!(f.docs.list_occurrences("2").unwrap().is_empty());
         let source_vector = f.docs.version_vector("1").unwrap();
         let destination_vector = f.docs.version_vector("2").unwrap();
         let input = UpdateQuestInput {
@@ -820,21 +825,20 @@ mod tests {
         let (updated, _, _) = update_quest_in_db(&f.quests, &quest.id, input).unwrap();
         let source = f.docs.list_quests("1").unwrap();
         let destination = f.docs.list_quests("2").unwrap();
-        assert_eq!(source.len(), 1);
+        assert!(source.is_empty());
         assert_eq!(destination.len(), 1);
-        assert_eq!(source[0].id, quest.id);
-        assert_eq!(source[0].space_id, "1");
-        assert!(source[0].deleted_at.is_some());
-        assert_eq!(source[0].title, quest.title);
-        assert_eq!(source[0].moved_to.as_deref(), Some(updated.id.as_str()));
-        assert_ne!(destination[0].id, quest.id);
+        assert_eq!(destination[0].id, quest.id);
         assert_eq!(destination[0].space_id, "2");
         assert_eq!(destination[0].deleted_at, None);
         assert_eq!(destination[0].moved_to, None);
         assert_eq!(destination[0].title, quest.title);
-        assert_eq!(updated, destination[0]);
-        assert_eq!(f.quests.get(&updated.id).unwrap(), updated);
-        assert!(f.quests.get(&quest.id).is_err());
+        assert_eq!(updated.id, quest.id);
+        assert_eq!(updated.space_id, "2");
+        assert_eq!(f.quests.get(&quest.id).unwrap(), destination[0]);
+        assert_eq!(f.quests.resolved(&quest.id).unwrap(), updated);
+        assert!(f.docs.list_occurrences("1").unwrap().is_empty());
+        assert_eq!(f.docs.list_occurrences("2").unwrap(), marks);
+        assert_eq!(f.quests.occurrences(&quest.id).unwrap(), marks);
         assert_ne!(source_vector, f.docs.version_vector("1").unwrap());
         assert_ne!(destination_vector, f.docs.version_vector("2").unwrap());
     }
@@ -888,31 +892,30 @@ mod tests {
     }
 
     #[test]
-    fn moving_checklist_to_new_space_keeps_the_description_in_both_copies() {
+    fn moving_a_checklist_keeps_its_description() {
         let f = Fixture::new();
-        let quest = f.create(Some("- [x] headphones\n- [ ] lunch"));
+        let quest = f.create(Some("- [ ] headphones\n- [ ] lunch"));
+        let updated =
+            f.update_description(&quest.id, "- [x] headphones\n- [ ] lunch", EditScope::All);
         let input = UpdateQuestInput {
             space_id: Some("2".to_string()),
             ..UpdateQuestInputBuilder::default().build()
         };
         let (moved, _, _) = update_quest_in_db(&f.quests, &quest.id, input).unwrap();
-        assert_ne!(moved.id, quest.id);
+        assert_eq!(moved.id, quest.id);
         assert_eq!(moved.space_id, "2");
         assert_eq!(moved.deleted_at, None);
         assert_eq!(moved.moved_to, None);
-        assert_eq!(moved.description, quest.description);
+        assert_eq!(moved.description, updated.description);
         assert_eq!(checklist::counts(moved.description.as_deref()), (1, 2));
         assert!(moved.is_checklist);
-        let source = f.docs.list_quests("1").unwrap();
-        assert_eq!(source.len(), 1);
-        assert_eq!(source[0].id, quest.id);
-        assert_eq!(source[0].space_id, "1");
-        assert!(source[0].deleted_at.is_some());
-        assert_eq!(source[0].moved_to.as_deref(), Some(moved.id.as_str()));
-        assert_eq!(source[0].description, quest.description);
-        assert_eq!(f.quests.get(&moved.id).unwrap(), moved);
-        assert!(f.quests.get(&quest.id).is_err());
+        assert!(f.docs.list_quests("1").unwrap().is_empty());
+        assert_eq!(f.quests.get(&quest.id).unwrap(), moved);
         assert_eq!(f.docs.list_quests("2").unwrap(), vec![moved]);
+        let history = f.quests.list_history(&quest.id, "description").unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, quest.id);
+        assert_eq!(history[0].description, quest.description);
     }
 
     #[test]

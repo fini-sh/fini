@@ -98,7 +98,7 @@ function onMap(spaceId: string) {
 
     <MapToExistingDialog
       v-if="pickerOpen"
-      :context="{ kind: 'backup-space', name: incoming.backup_space_name }"
+      :name="incoming.backup_space_name"
       :spaces="localSpaces"
       @cancel="pickerOpen = false"
       @confirm="onMap"

@@ -3,8 +3,8 @@ import { computed, ref } from "vue";
 import { shortUuid } from "../utils/shortUuid";
 import { SPACE_COLOR_CLASS, type Space } from "../stores/space";
 
-const props = defineProps<{
-  context: { kind: "backup-space" | "peer-space"; name: string };
+defineProps<{
+  name: string;
   spaces: Space[];
 }>();
 
@@ -15,12 +15,6 @@ const emit = defineEmits<{
 
 const selectedId = ref("");
 const canConfirm = computed(() => Boolean(selectedId.value));
-
-const blurb = computed(() =>
-  props.context.kind === "peer-space"
-    ? `Pick the local space to keep in sync with ${props.context.name}.`
-    : `Pick the local space to merge ${props.context.name} into. Imported quests will be reassigned to it.`,
-);
 
 function spaceColor(id: string): string {
   const cls = SPACE_COLOR_CLASS[id];
@@ -40,7 +34,7 @@ function confirmSelection() {
       <div class="relative w-full max-w-sm rounded-xl bg-base-100 shadow-2xl">
         <div class="p-4 pb-3">
           <h3 class="text-base font-semibold">Map to existing space</h3>
-          <p class="mt-1 text-sm opacity-60">{{ blurb }}</p>
+          <p class="mt-1 text-sm opacity-60">Pick the local space to merge {{ name }} into. Imported quests will be reassigned to it.</p>
         </div>
 
         <ul class="max-h-64 overflow-y-auto border-t border-base-200" role="listbox" aria-label="Pick a local space">

@@ -54,6 +54,7 @@ impl SpaceMappingRepository {
     pub fn is_active(&self, peer: &str, space: &str) -> Result<bool, String> {
         Ok(self.active(peer)?.iter().any(|id| id == space))
     }
+
     pub fn stop(&self, peer: &str, spaces: &[String], ended_at: &str) -> Result<(), String> {
         self.db.write_transaction(|db| {
             for mut row in db

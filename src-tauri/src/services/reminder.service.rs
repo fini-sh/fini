@@ -463,12 +463,7 @@ impl ReminderService {
         let reminders = self.reminders.list(quest_id)?;
         let now = chrono::Utc::now();
         self.quests.reminder_occurrence(quest_id, |day| {
-            if reminders.is_empty() {
-                return day.due_at().is_some_and(|at| at > now);
-            }
-            reminders
-                .iter()
-                .any(|reminder| reminder.moment(day).is_some_and(|at| at > now))
+            ReminderRepository::fires_later(day, &reminders, now)
         })
     }
 

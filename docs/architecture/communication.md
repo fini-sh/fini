@@ -52,9 +52,9 @@ quests only while that view is open.
 The quest store reads the full selected list if the event bridge reports lost
 bus events. Remaining quest IDs cannot identify the missed changes.
 
-A move replaces the displayed identity without losing its position. Rank
-changes keep other occurrence fields unchanged. An editor owns unsaved text;
-events can update stored fields but cannot replace a local edit.
+A move to a different space keeps the quest ID. Rank changes keep other
+occurrence fields unchanged. An editor owns unsaved text; events can update
+stored fields but cannot replace a local edit.
 Closing the Focus scope choice cancels the proposed description or checklist
 change without discarding unrelated title text.
 
@@ -72,13 +72,13 @@ Notification order stays inside Rust too. It separates earlier queued edits
 from later edits when app backup import accepts local snoozes. Reminder import
 has its own fact because device data can change without a quest change.
 
-App writes, CLI imports and peer imports use the same selected-state contract.
-Events distinguish a new identity, a deletion, a restore and other changes.
-A moved-away source is deleted from the user's view. Purge means no stored copy
-remains; removal of a local space means the identity left this device.
-Unchanged selected state and reminders produce no quest event.
-[Copy selection](data.md#moves-copies-and-local-space-deletion) determines which
-quest and occurrence marks subscribers can read.
+App writes, CLI imports and peer imports use the same selection rule.
+[Quest placement](data.md#moves-copies-and-local-space-deletion) gives the
+quests and occurrence marks subscribers can read. Historical moved-away
+records stay deleted. Purge removes the placement of a deleted quest.
+Deleting a local space removes its quests from this device, not from its peers.
+A missing document file or a read error does not show that a purge occurred.
+If the selected state and reminders stay the same, Fini publishes no quest event.
 
 Reminder processing uses these facts to schedule eligible local reminders and
 cancel obsolete notifications. Move cancellation precedes destination scheduling.
@@ -250,16 +250,16 @@ The session receives frames while an outgoing write waits for the peer to read.
 A close signal does not wait behind queued frames or blocked writes. Canceling
 a partial write ends that writer; it cannot start another frame.
 
-Traffic uses the first green channel, with the primary first. Changes remain
-in durable space documents when no channel is green. There is no per-peer
-outbox or acknowledgement history.
+Traffic uses the first green channel, with the primary first. Space metadata
+and quest data stay in their documents when no channel is green. There is no
+per-peer outbox or acknowledgement history.
 
 Devices compare version vectors when a session starts, after local edits
 settle, and periodically while connected. They exchange missing document updates
 and can relay edits received from another pair. CLI writes enter this flow
 through the app's local update import; the CLI runs no sync sessions.
 
-A space history can exceed the channel's frame limit. Updates travel in
+A sync update can exceed the channel's frame limit. Updates travel in
 bounded frames, including encoding overhead. A partial transfer changes no
 document. After a disconnect, version comparison finds the still-missing data.
 
@@ -285,8 +285,9 @@ A pair syncs only the spaces that the two devices map.
 - A built-in space has the same id on the two devices. A custom space can
   need a choice: a new space, or a space that exists
   (`space_sync_resolve_custom_space_mapping`).
-- A new mapping compares the space documents and sends the missing updates.
-  Later comparisons send further changes in the background.
+- A new mapping compares [current space and quest data](data.md#peer-updates)
+  and sends the missing updates. Later comparisons send further changes in
+  the background.
 - To stop, a device ends its own mapping. The peer keeps its permission.
   Re-enabling a local mapping needs no new approval while the peer still
   permits that space. Mapping timestamps are local history, not peer ordering.

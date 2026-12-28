@@ -13,7 +13,7 @@ data. Data ownership and per-document files are in
 app or CLI start
   services and commands
     repositories                 hold the ports that they need
-      DbDataSource               port for device SQL data
+      DbDataSource               port for SQLite data and snapshot bytes
         DieselDbDataSource       adapter
           DbPool                 pooled SQLite connections
       SpaceDocDataSource         port for synced space documents
@@ -51,11 +51,10 @@ frontend see no Loro type or SQL connection. See
    connection across an `.await`.
 3. Keep SQL in the `DieselDbDataSource` adapter. Repositories express data
    operations through the port. Commands and services call repositories.
-4. Device-row writes that must be saved together use one transaction on one
-   connection through `DbDataSource`. A concrete repository coordinates an
-   operation that uses both ports. Follow
-   [Data ownership](architecture/data.md#data-ownership) for its write order;
-   Loro and SQLite cannot share a transaction.
+4. Writes that must take effect together use one transaction on one connection
+   through `DbDataSource`. A repository coordinates an operation that uses both
+   ports. If the operation includes document changes, store their snapshot bytes
+   in the same SQLite transaction. SQLite cannot roll back native file writes.
 
 5. A transaction that writes begins with `IMMEDIATE`, not as a plain
    `transaction`. `WriteTransaction::write_transaction` (`db.service.rs`) does this
@@ -64,9 +63,9 @@ frontend see no Loro type or SQL connection. See
    `SQLITE_BUSY_SNAPSHOT`); `busy_timeout` does not help it. An immediate
    transaction takes the write lock at its start, so another writer waits
    for it. The tests in `db.service.rs` (`write_lock_tests`) show both.
-6. Save shared changes as durable Loro updates. Follow
-   [Data ownership](architecture/data.md#data-ownership) for write order and
-   cleanup. SpaceSync compares document state instead of keeping an outbox.
+6. Store shared document content in Loro format. Follow
+   [Data ownership](architecture/data.md#data-ownership) for snapshot and file
+   rules. SpaceSync compares current state instead of keeping an outbox.
 7. Publish events after durable writes, on `EventBus` (ADR-0010 D8).
    Repositories publish nothing. Commands and import callers publish domain
    facts; subscribers read the current state through repositories.
@@ -136,6 +135,21 @@ Startup records every migration that the fixed schema covers. Later migrations
 remain pending until they run. Keep the schema fixed at its declared migration
 version; add later changes as ordinary migrations. A schema comparison test
 checks the fixed schema against the final historical SQL structure.
+
+#### Migration 33
+
+Migration 33 separates quest documents and creates `quest_spaces`. The quest
+ID is its primary key. The space ID refers to `spaces`. The row also stores
+the quest number, move permission, and optional native snapshot bytes. The
+`spaces` table also gains a nullable `native_snapshot` column.
+
+When version 33 is pending, startup writes and checks the converted files.
+The schema, initial placements, and migration stamp commit in the same SQLite
+transaction. Migrated quests cannot move. A null snapshot uses the native
+files. See [Cutover](architecture/data.md#cutover) for file recovery.
+
+An earlier draft with a different schema or saved move requests is refused.
+There is no additional migration, move queue, or new-move replay at startup.
 
 ### Migration contract
 

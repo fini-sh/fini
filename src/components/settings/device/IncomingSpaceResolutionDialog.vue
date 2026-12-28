@@ -4,15 +4,8 @@ import { useDeviceStore } from "../../../stores/device.store";
 import { useSpaceSyncStore } from "../../../stores/space-sync.store";
 import { useSpaceStore } from "../../../stores/space";
 import { shortUuid } from "../../../utils/shortUuid";
-import MapToExistingDialog from "../../MapToExistingDialog.vue";
 
-const EMBEDDED_SPACE_IDS = new Set(["1", "2", "3"]);
-
-function isEmbeddedSpaceId(spaceId: string): boolean {
-  return EMBEDDED_SPACE_IDS.has(spaceId);
-}
-
-type ResolutionMode = "create_new" | "use_existing";
+const CREATE_NEW = "create_new";
 
 const deviceStore = useDeviceStore();
 const spaceSyncStore = useSpaceSyncStore();
@@ -20,9 +13,6 @@ const spaceStore = useSpaceStore();
 const saving = ref(false);
 const error = ref<string | null>(null);
 const deferredKey = ref<string | null>(null);
-const showMapPicker = ref(false);
-const resolutionModeByRemoteId = ref<Record<string, ResolutionMode>>({});
-const resolutionExistingByRemoteId = ref<Record<string, string>>({});
 
 const pendingRequests = computed(() => spaceSyncStore.listPendingSpaceSyncRequests());
 const unresolvedEntries = computed(() => {
@@ -46,7 +36,6 @@ const activeDialog = computed(() => {
     if (!requestedSpaceId) continue;
     const customSpace = request.custom_spaces.find((space) => space.space_id === requestedSpaceId);
     const requestedSpaceName = customSpace?.name ?? spaceStore.spaces.find((space) => space.id === requestedSpaceId)?.name ?? shortUuid(requestedSpaceId);
-    const customMessage = customSpace ? " You will choose how to map this custom space after approval." : "";
 
     return {
       kind: "approve" as const,
@@ -54,7 +43,7 @@ const activeDialog = computed(() => {
       peerDeviceId: request.peer_device_id,
       spaceId: requestedSpaceId,
       title: "Incoming space sync request",
-      message: `${peerName} wants to sync ${requestedSpaceName} with this device.${customMessage}`,
+      message: `${peerName} wants to sync ${requestedSpaceName} with this device.`,
       incomingSpace: null,
     };
   }
@@ -86,55 +75,6 @@ const activeApproveSpaceCount = computed(() => {
   if (!dialog || dialog.kind !== "approve") return 0;
   return 1;
 });
-
-const activeResolutionMode = computed<ResolutionMode>(() => {
-  const incomingSpace = activeIncomingSpace.value;
-  if (!incomingSpace) return "create_new";
-  return resolutionModeByRemoteId.value[incomingSpace.space_id] ?? "create_new";
-});
-
-const activeExistingSpaceId = computed(() => {
-  const incomingSpace = activeIncomingSpace.value;
-  if (!incomingSpace) return "";
-  return resolutionExistingByRemoteId.value[incomingSpace.space_id] ?? "";
-});
-
-const selectableSpaces = computed(() => {
-  const incomingSpace = activeIncomingSpace.value;
-  if (!incomingSpace) return [];
-
-  return spaceStore.spaces.filter((space) => {
-    return !isEmbeddedSpaceId(space.id) || space.id === incomingSpace.space_id;
-  });
-});
-
-const canConfirm = computed(() => {
-  if (!activeDialog.value) return false;
-  if (activeDialog.value.kind === "approve") return true;
-  if (activeResolutionMode.value !== "use_existing") return true;
-  return Boolean(activeExistingSpaceId.value);
-});
-
-watch(
-  unresolvedEntries,
-  (next) => {
-    for (const entry of next) {
-      if (!resolutionModeByRemoteId.value[entry.space.space_id]) {
-        resolutionModeByRemoteId.value[entry.space.space_id] = "create_new";
-      }
-
-      if (!resolutionExistingByRemoteId.value[entry.space.space_id]) {
-        const firstSelectable = spaceStore.spaces.find((space) => {
-          return !isEmbeddedSpaceId(space.id) || space.id === entry.space.space_id;
-        });
-        if (firstSelectable) {
-          resolutionExistingByRemoteId.value[entry.space.space_id] = firstSelectable.id;
-        }
-      }
-    }
-  },
-  { immediate: true },
-);
 
 watch(activeDialog, (next) => {
   if (next) {
@@ -171,36 +111,6 @@ function dismissDialog() {
   deferredKey.value = activeDialog.value.key;
 }
 
-function setResolutionMode(mode: ResolutionMode) {
-  const incomingSpace = activeIncomingSpace.value;
-  if (!incomingSpace) return;
-
-  resolutionModeByRemoteId.value[incomingSpace.space_id] = mode;
-  if (mode !== "use_existing") return;
-  if (resolutionExistingByRemoteId.value[incomingSpace.space_id]) return;
-
-  const firstSelectable = spaceStore.spaces.find((space) => {
-    return !isEmbeddedSpaceId(space.id) || space.id === incomingSpace.space_id;
-  });
-  if (firstSelectable) {
-    resolutionExistingByRemoteId.value[incomingSpace.space_id] = firstSelectable.id;
-  }
-}
-
-async function createAndConfirm() {
-  setResolutionMode("create_new");
-  await confirmDialog();
-}
-
-async function mapToExistingAndConfirm(spaceId: string) {
-  showMapPicker.value = false;
-  const incomingSpace = activeIncomingSpace.value;
-  if (!incomingSpace) return;
-  resolutionModeByRemoteId.value[incomingSpace.space_id] = "use_existing";
-  resolutionExistingByRemoteId.value[incomingSpace.space_id] = spaceId;
-  await confirmDialog();
-}
-
 async function confirmDialog() {
   const dialog = activeDialog.value;
   if (!dialog) return;
@@ -217,17 +127,11 @@ async function confirmDialog() {
     }
 
     const incomingSpace = dialog.incomingSpace;
-    const existingSpaceId = activeExistingSpaceId.value;
-    if (activeResolutionMode.value === "use_existing" && !existingSpaceId) {
-      error.value = "Select existing local space to link.";
-      return;
-    }
-
     await spaceSyncStore.setCustomSpaceMapping(
       dialog.peerDeviceId,
       incomingSpace.space_id,
-      activeResolutionMode.value,
-      activeResolutionMode.value === "use_existing" ? existingSpaceId : undefined,
+      CREATE_NEW,
+      undefined,
       incomingSpace.name,
     );
     await spaceStore.listSpaces();
@@ -279,8 +183,8 @@ async function confirmDialog() {
             <button
               class="btn btn-primary btn-sm"
               data-testid="approve-space-sync"
-              :disabled="!canConfirm || saving"
-              @click="void confirmDialog()"
+              :disabled="saving"
+              @click="confirmDialog"
             >
               <template v-if="saving">Saving…</template>
               <template v-else>Approve sync</template>
@@ -288,14 +192,10 @@ async function confirmDialog() {
           </template>
           <template v-else-if="activeIncomingSpace">
             <button
-              class="btn btn-sm"
-              @click="showMapPicker = true"
-            >Map to existing</button>
-            <button
               class="btn btn-primary btn-sm"
               data-testid="approve-space-sync"
               :disabled="saving"
-              @click="void createAndConfirm()"
+              @click="confirmDialog"
             >
               <template v-if="saving">Saving…</template>
               <template v-else>Create</template>
@@ -304,13 +204,5 @@ async function confirmDialog() {
         </div>
       </div>
     </div>
-
-    <MapToExistingDialog
-      v-if="showMapPicker && activeIncomingSpace"
-      :context="{ kind: 'peer-space', name: activeIncomingSpace.name }"
-      :spaces="selectableSpaces"
-      @cancel="showMapPicker = false"
-      @confirm="(id) => void mapToExistingAndConfirm(id)"
-    />
   </Teleport>
 </template>

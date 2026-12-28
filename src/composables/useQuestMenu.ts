@@ -9,6 +9,7 @@ import {
   TrashIcon,
 } from "@heroicons/vue/24/outline";
 import type { MenuItem } from "./useContextMenu";
+import { useToast } from "./useToast";
 import { isRepeating, useQuestStore, type Quest, type UpdateQuestInput } from "../stores/quest";
 import { SPACE_COLOR_CLASS, spaceName, useSpaceStore } from "../stores/space";
 import { QuestStatus } from "../utils/quest";
@@ -46,6 +47,7 @@ function spaceColorFromCss(cssClass: string | undefined): string | undefined {
 export function useQuestMenu(source: MaybeRefOrGetter<Quest>) {
   const store = useQuestStore();
   const spaceStore = useSpaceStore();
+  const toast = useToast();
 
   const quest = computed(() => toValue(source));
   const active = computed(() => quest.value.status === QuestStatus.Active);
@@ -77,7 +79,7 @@ export function useQuestMenu(source: MaybeRefOrGetter<Quest>) {
       label: spaceName(spaceStore.status, s.id),
       selected: s.id === quest.value.space_id,
       spaceColor: spaceColorFromCss(SPACE_COLOR_CLASS[s.id]),
-      action: s.id === quest.value.space_id ? undefined : () => update({ space_id: s.id }),
+      action: s.id === quest.value.space_id ? undefined : () => update({ space_id: s.id })?.catch((error) => toast.error(String(error))),
     })),
   }));
 

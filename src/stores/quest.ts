@@ -536,10 +536,7 @@ export const useQuestStore = defineStore("quest", () => {
     return quest;
   }
 
-  async function updateQuest(
-    id: string,
-    input: UpdateQuestInput,
-  ) {
+  async function updateQuest(id: string, input: UpdateQuestInput) {
     const spaceId = requireQuest(id);
     const generation = query.generation;
     const write = moveWrite.then(async () => {
@@ -556,8 +553,10 @@ export const useQuestStore = defineStore("quest", () => {
       return await write;
     } catch (e) {
       if (generation === query.generation) {
-        await listChangedQuests(new Map([[id, false]])).catch(() => undefined);
-        if (generation === query.generation) error.value = String(e);
+        await listChangedQuests(new Map([[id, false]])).catch((readError) => {
+          if (generation === query.generation) error.value = String(readError);
+        });
+        if (generation === query.generation && !error.value && (!input.space_id || input.space_id === spaceId)) error.value = String(e);
       }
       throw e;
     }

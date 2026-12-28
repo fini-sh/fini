@@ -1,12 +1,16 @@
+use super::db_data_source::{SpaceStatusRead, QUEST_REMOVED};
 use super::{DbDataSource, DbSession, LocalWrite};
 use crate::models::*;
 use crate::schema::{
-    channels, focus_history, notification_snoozes, pair_space_mappings, paired_devices, reminders,
-    settings, spaces,
+    channels, focus_history, notification_snoozes, pair_space_mappings, paired_devices,
+    quest_spaces, reminders, settings, spaces,
 };
 use crate::services::db::{DbPool, WriteTransaction};
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
+use std::collections::BTreeMap;
+
+type SpaceStatusReads = BTreeMap<String, SpaceStatusRead>;
 
 pub struct DieselDbDataSource {
     pool: DbPool,
@@ -24,36 +28,87 @@ impl DbDataSource for DieselDbDataSource {
         work: &mut dyn FnMut(&mut dyn DbSession) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut conn = self.pool.get()?;
-        conn.transaction::<_, diesel::result::Error, _>(|conn| {
-            let mut session = DieselSession {
-                conn,
-                writable: false,
-            };
-            work(&mut session)
-                .map_err(|error| diesel::result::Error::QueryBuilderError(error.into()))
-        })
-        .map_err(|error| error.to_string())
+        let mut status_reads = SpaceStatusReads::new();
+        let result = conn
+            .transaction::<_, diesel::result::Error, _>(|conn| {
+                let mut session = DieselSession {
+                    conn,
+                    writable: false,
+                    status_reads: &mut status_reads,
+                };
+                work(&mut session)
+                    .map_err(|error| diesel::result::Error::QueryBuilderError(error.into()))
+            })
+            .map_err(|error| error.to_string());
+        drop(conn);
+        status_reads.into_values().for_each(|read| read(self));
+        result
     }
     fn write_session(
         &self,
         work: &mut dyn FnMut(&mut dyn DbSession) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut conn = self.pool.get()?;
+        let mut status_reads = SpaceStatusReads::new();
         conn.write_transaction(|conn| {
             work(&mut DieselSession {
                 conn,
                 writable: true,
+                status_reads: &mut status_reads,
             })
-        })
+        })?;
+        drop(conn);
+        status_reads.into_values().for_each(|read| read(self));
+        Ok(())
     }
 }
 
 struct DieselSession<'a> {
     conn: &'a mut SqliteConnection,
     writable: bool,
+    status_reads: &'a mut SpaceStatusReads,
 }
 
 impl DbSession for DieselSession<'_> {
+    fn read_space_status_after_session(&mut self, id: &str, read: SpaceStatusRead) {
+        self.status_reads.entry(id.into()).or_insert(read);
+    }
+
+    fn quest_snapshot(&mut self, id: &str) -> Result<Option<Vec<u8>>, String> {
+        quest_spaces::table
+            .find(id)
+            .select(quest_spaces::native_snapshot)
+            .first(self.conn)
+            .map_err(|error| error.to_string())
+    }
+
+    fn space_snapshot(&mut self, id: &str) -> Result<Option<Vec<u8>>, String> {
+        spaces::table
+            .find(id)
+            .select(spaces::native_snapshot)
+            .first(self.conn)
+            .map_err(|error| error.to_string())
+    }
+
+    fn quest_spaces(
+        &mut self,
+        space: Option<&str>,
+    ) -> Result<Vec<(String, String, String, bool)>, String> {
+        let mut query = quest_spaces::table.into_boxed();
+        if let Some(space) = space {
+            query = query.filter(quest_spaces::space_id.eq(space));
+        }
+        query
+            .select((
+                quest_spaces::quest_id,
+                quest_spaces::space_id,
+                quest_spaces::quest_number,
+                quest_spaces::may_move,
+            ))
+            .load(self.conn)
+            .map_err(|error| error.to_string())
+    }
+
     fn list_spaces(&mut self) -> Result<Vec<Space>, String> {
         spaces::table
             .select(Space::as_select())
@@ -117,6 +172,19 @@ impl DbSession for DieselSession<'_> {
             .load(self.conn)
             .map_err(|e| e.to_string())
     }
+    fn list_quest_removals(&mut self, space: &str) -> Result<Vec<(String, String)>, String> {
+        let prefix = format!("{QUEST_REMOVED}{space}/");
+        let rows = settings::table
+            .filter(settings::key.like(format!("{prefix}%")))
+            .select((settings::key, settings::value))
+            .order(settings::key.asc())
+            .load::<(String, String)>(self.conn)
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.strip_prefix(&prefix)?.into(), value)))
+            .collect())
+    }
     fn find_setting(&mut self, key: &str) -> Result<Option<String>, String> {
         settings::table
             .find(key)
@@ -130,6 +198,87 @@ impl DbSession for DieselSession<'_> {
             return Err("a local write requires a write transaction".to_string());
         }
         match value {
+            LocalWrite::QuestSnapshot(id, bytes) => {
+                let count = diesel::update(quest_spaces::table.find(id))
+                    .set(quest_spaces::native_snapshot.eq(bytes))
+                    .execute(self.conn)
+                    .map_err(|error| error.to_string())?;
+                if count != 1 {
+                    return Err("The quest space is absent.".into());
+                }
+                Ok(count)
+            }
+            LocalWrite::SpaceSnapshot(space, bytes) => {
+                let count = diesel::update(spaces::table.find(space.id))
+                    .set((
+                        spaces::name.eq(space.name),
+                        spaces::created_at.eq(space.created_at),
+                        spaces::native_snapshot.eq(bytes),
+                    ))
+                    .execute(self.conn)
+                    .map_err(|error| error.to_string())?;
+                if count != 1 {
+                    return Err("The space is absent.".into());
+                }
+                Ok(count)
+            }
+            LocalWrite::QuestSpace(id, space, number, may_move) => {
+                diesel::insert_into(quest_spaces::table)
+                    .values((
+                        quest_spaces::quest_id.eq(id),
+                        quest_spaces::space_id.eq(space),
+                        quest_spaces::quest_number.eq(number),
+                        quest_spaces::may_move.eq(may_move),
+                    ))
+                    .execute(self.conn)
+            }
+            LocalWrite::ShareQuestSpace(id, space) => diesel::update(
+                quest_spaces::table
+                    .find(id)
+                    .filter(quest_spaces::space_id.eq(space)),
+            )
+            .set(quest_spaces::may_move.eq(false))
+            .execute(self.conn),
+            LocalWrite::RemoveQuestSpace(id, space) => {
+                let count = diesel::delete(
+                    quest_spaces::table
+                        .find(id)
+                        .filter(quest_spaces::space_id.eq(space)),
+                )
+                .execute(self.conn)
+                .map_err(|error| error.to_string())?;
+                if count != 1 {
+                    return Err("Fini could not remove the quest space.".into());
+                }
+                Ok(count)
+            }
+            LocalWrite::MoveQuestSpace(id, source, space) => {
+                let count = diesel::update(
+                    quest_spaces::table
+                        .find(&id)
+                        .filter(quest_spaces::space_id.eq(source))
+                        .filter(quest_spaces::may_move.eq(true)),
+                )
+                .set(quest_spaces::space_id.eq(&space))
+                .execute(self.conn)
+                .map_err(|error| error.to_string())?;
+                if count != 1 {
+                    return Err("Fini cannot move this quest.".into());
+                }
+                diesel::update(focus_history::table.filter(focus_history::quest_id.eq(id)))
+                    .set(focus_history::space_id.eq(space))
+                    .execute(self.conn)
+            }
+            LocalWrite::SpaceOrder(id, order) => {
+                let count = diesel::update(spaces::table.find(id))
+                    .set(spaces::item_order.eq(order))
+                    .execute(self.conn)
+                    .map_err(|error| error.to_string())?;
+                if count != 1 {
+                    return Err("The space is absent.".into());
+                }
+                Ok(count)
+            }
             LocalWrite::Space(row) => {
                 let values = (
                     spaces::id.eq(&row.id),
@@ -149,7 +298,13 @@ impl DbSession for DieselSession<'_> {
                     .execute(self.conn)
             }
             LocalWrite::DeleteSpace(id) => {
-                diesel::delete(spaces::table.find(id)).execute(self.conn)
+                let count = diesel::delete(spaces::table.find(id))
+                    .execute(self.conn)
+                    .map_err(|error| error.to_string())?;
+                if count != 1 {
+                    return Err("Fini could not delete the space.".into());
+                }
+                Ok(count)
             }
             LocalWrite::Reminder(row) => {
                 let values = (

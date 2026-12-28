@@ -87,6 +87,7 @@ async function createQuestWithTodayReminder(
 ): Promise<{ quest: Quest; reminder: Reminder }> {
   await tauriPage.waitForSelector('[data-testid="chat-input"]', 30_000);
   await fillTextarea(tauriPage, '[data-testid="chat-input"]', title);
+  await tauriPage.waitForSelector('[data-testid="chat-submit"]:not(:disabled)', 30_000);
   await tauriPage.press('[data-testid="chat-input"]', 'Enter');
 
   // A new quest only shows up as a backlog row when something else is

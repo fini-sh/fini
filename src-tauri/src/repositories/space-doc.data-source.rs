@@ -1,4 +1,5 @@
-use crate::models::{Quest, QuestOccurrence, Space};
+use super::quest_doc_data_source::QuestEdit;
+use crate::models::{ChannelKind, Quest, QuestOccurrence, Space};
 
 /// The stored space data. Reads include deleted keys; repositories select
 /// one copy per quest id before they apply public filters.
@@ -19,6 +20,21 @@ pub struct SpaceStatus {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct QuestDevice {
+    pub space_id: String,
+    pub quest_id: String,
+    pub quest_number: String,
+    pub device_id: String,
+}
+
+pub struct SpacePeer<'a> {
+    pub device_id: &'a str,
+    pub key: &'a str,
+    pub kind: ChannelKind,
+    pub local_key: &'a str,
+}
+
 pub trait SpaceDocDataSource: Send + Sync {
     /// Global reads use the current local membership, not folder presence.
     fn set_local_data(&self, _db: std::sync::Arc<dyn super::DbDataSource>) {}
@@ -37,6 +53,7 @@ pub trait SpaceDocDataSource: Send + Sync {
             .find(|space| space.id == id)
             .ok_or_else(|| format!("space not found: {id}"))
     }
+    fn space_in(&self, id: &str, db: &mut dyn super::DbSession) -> Result<Space, String>;
     /// Read the stored space doc into its cache; a valid cache needs no read.
     /// An explicit call can read again after failure. It does not reset data or start services.
     fn start_space(&self, id: &str) -> Result<(), String> {
@@ -51,12 +68,47 @@ pub trait SpaceDocDataSource: Send + Sync {
     fn list_spaces(&self) -> Result<Vec<Space>, String>;
     fn list_quests(&self, space_id: &str) -> Result<Vec<Quest>, String>;
     fn list_occurrences(&self, space_id: &str) -> Result<Vec<QuestOccurrence>, String>;
+    fn list_quests_in(
+        &self,
+        space_id: &str,
+        _db: &mut dyn super::DbSession,
+    ) -> Result<Vec<Quest>, String> {
+        self.list_quests(space_id)
+    }
+    fn list_occurrences_in(
+        &self,
+        space_id: &str,
+        _db: &mut dyn super::DbSession,
+    ) -> Result<Vec<QuestOccurrence>, String> {
+        self.list_occurrences(space_id)
+    }
     fn get_quest(&self, id: &str) -> Result<Option<Quest>, String>;
     fn create_space(&self, space: &Space) -> Result<(), String>;
     fn update_space(&self, space: &Space) -> Result<(), String>;
-    fn delete_space(&self, space_id: &str) -> Result<(), String>;
+    fn update_space_in(
+        &self,
+        id: &str,
+        name: &str,
+        db: &mut dyn super::DbSession,
+    ) -> Result<Space, String>;
+    fn delete_space_files(&self, space_id: &str) -> Result<(), String>;
+    fn create_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String>;
+    /// Write quest values from a backup, including a moved deletion record.
     fn write_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String>;
-    fn delete_quest(&self, space_id: &str, quest_id: &str) -> Result<(), String>;
+    fn update_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String>;
+    fn write_quest_edit(
+        &self,
+        space: &str,
+        id: &str,
+        edit: &mut QuestEdit<'_>,
+        db: &mut dyn super::DbSession,
+    ) -> Result<(), String>;
+    fn move_quest_space(
+        &self,
+        id: &str,
+        source: &str,
+        destination: &str,
+    ) -> Result<(Quest, Vec<QuestOccurrence>), String>;
     fn write_occurrence(&self, space_id: &str, occurrence: &QuestOccurrence) -> Result<(), String>;
     fn delete_occurrence(
         &self,
@@ -65,10 +117,55 @@ pub trait SpaceDocDataSource: Send + Sync {
         period_key: &str,
     ) -> Result<(), String>;
     fn version_vector(&self, space_id: &str) -> Result<Vec<u8>, String>;
+    /// Record the local device before a content frame goes to a peer.
+    /// The session supplies the peer key.
+    fn record_space_device(
+        &self,
+        space: &str,
+        vector: &[u8],
+        peer: &str,
+        key: &str,
+        kind: ChannelKind,
+        local_key: &str,
+    ) -> Result<bool, String>;
+    fn list_quest_devices(
+        &self,
+        space: &str,
+        peer: &SpacePeer<'_>,
+    ) -> Result<Vec<QuestDevice>, String>;
+    fn accept_quest_device(
+        &self,
+        device: &QuestDevice,
+        peer: &SpacePeer<'_>,
+    ) -> Result<bool, String>;
+    fn set_quest_device_accepted(
+        &self,
+        device: &QuestDevice,
+        peer: &SpacePeer<'_>,
+    ) -> Result<(), String>;
     fn compare_version_vector(&self, space_id: &str, peer: &[u8]) -> Result<bool, String>;
+    fn compare_peer_vector(&self, space_id: &str, peer: &[u8]) -> Result<Option<bool>, String>;
+    fn export_peer_updates(
+        &self,
+        space_id: &str,
+        peer: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), String>;
+    fn import_peer_updates(
+        &self,
+        space_id: &str,
+        bytes: &[u8],
+        peer: &SpacePeer<'_>,
+    ) -> Result<Result<(), String>, String>;
     fn export_updates(&self, space_id: &str, peer: &[u8]) -> Result<Vec<u8>, String>;
     fn import_updates(&self, space_id: &str, bytes: &[u8]) -> Result<(), String>;
     fn export_snapshot(&self, space_id: &str) -> Result<Vec<u8>, String>;
+    fn export_backup_snapshot(
+        &self,
+        _space_id: &str,
+        _db: &mut dyn super::DbSession,
+    ) -> Result<Vec<u8>, String> {
+        Err("Fini cannot export this backup.".into())
+    }
     /// Read archive values in isolation. Never merge an archive into a live doc.
     fn import_snapshot(
         &self,
@@ -126,6 +223,10 @@ impl SpaceDocDataSource for SpaceDocScope {
         self.check(id)?;
         self.source.space(id)
     }
+    fn space_in(&self, id: &str, db: &mut dyn super::DbSession) -> Result<Space, String> {
+        self.check(id)?;
+        self.source.space_in(id, db)
+    }
     fn space_status(&self, id: &str) -> Result<SpaceStatus, String> {
         self.check(id)?;
         self.source.space_status(id)
@@ -141,6 +242,22 @@ impl SpaceDocDataSource for SpaceDocScope {
     fn list_occurrences(&self, id: &str) -> Result<Vec<QuestOccurrence>, String> {
         self.check(id)?;
         self.source.list_occurrences(id)
+    }
+    fn list_quests_in(
+        &self,
+        id: &str,
+        db: &mut dyn super::DbSession,
+    ) -> Result<Vec<Quest>, String> {
+        self.check(id)?;
+        self.source.list_quests_in(id, db)
+    }
+    fn list_occurrences_in(
+        &self,
+        id: &str,
+        db: &mut dyn super::DbSession,
+    ) -> Result<Vec<QuestOccurrence>, String> {
+        self.check(id)?;
+        self.source.list_occurrences_in(id, db)
     }
     fn get_quest(&self, id: &str) -> Result<Option<Quest>, String> {
         let mut candidates = Vec::new();
@@ -177,17 +294,51 @@ impl SpaceDocDataSource for SpaceDocScope {
         self.check(&space.id)?;
         self.source.update_space(space)
     }
-    fn delete_space(&self, id: &str) -> Result<(), String> {
+    fn update_space_in(
+        &self,
+        id: &str,
+        name: &str,
+        db: &mut dyn super::DbSession,
+    ) -> Result<Space, String> {
         self.check(id)?;
-        self.source.delete_space(id)
+        self.source.update_space_in(id, name, db)
+    }
+    fn delete_space_files(&self, id: &str) -> Result<(), String> {
+        self.check(id)?;
+        self.source.delete_space_files(id)
+    }
+    fn create_quest(&self, id: &str, quest: &Quest) -> Result<(), String> {
+        self.check(id)?;
+        self.source.create_quest(id, quest)
     }
     fn write_quest(&self, id: &str, quest: &Quest) -> Result<(), String> {
         self.check(id)?;
         self.source.write_quest(id, quest)
     }
-    fn delete_quest(&self, id: &str, quest: &str) -> Result<(), String> {
+    fn update_quest(&self, id: &str, quest: &Quest) -> Result<(), String> {
         self.check(id)?;
-        self.source.delete_quest(id, quest)
+        self.source.update_quest(id, quest)
+    }
+    fn write_quest_edit(
+        &self,
+        space: &str,
+        id: &str,
+        edit: &mut QuestEdit<'_>,
+        db: &mut dyn super::DbSession,
+    ) -> Result<(), String> {
+        self.check(space)?;
+        self.source.write_quest_edit(space, id, edit, db)
+    }
+
+    fn move_quest_space(
+        &self,
+        id: &str,
+        source: &str,
+        destination: &str,
+    ) -> Result<(Quest, Vec<QuestOccurrence>), String> {
+        self.check(source)?;
+        self.check(destination)?;
+        self.source.move_quest_space(id, source, destination)
     }
     fn write_occurrence(&self, id: &str, day: &QuestOccurrence) -> Result<(), String> {
         self.check(id)?;
@@ -201,9 +352,63 @@ impl SpaceDocDataSource for SpaceDocScope {
         self.check(id)?;
         self.source.version_vector(id)
     }
+    fn record_space_device(
+        &self,
+        space: &str,
+        vector: &[u8],
+        peer: &str,
+        key: &str,
+        kind: ChannelKind,
+        local_key: &str,
+    ) -> Result<bool, String> {
+        self.check(space)?;
+        self.source
+            .record_space_device(space, vector, peer, key, kind, local_key)
+    }
+    fn list_quest_devices(
+        &self,
+        space: &str,
+        peer: &SpacePeer<'_>,
+    ) -> Result<Vec<QuestDevice>, String> {
+        self.check(space)?;
+        self.source.list_quest_devices(space, peer)
+    }
+    fn accept_quest_device(
+        &self,
+        device: &QuestDevice,
+        peer: &SpacePeer<'_>,
+    ) -> Result<bool, String> {
+        self.check(&device.space_id)?;
+        self.source.accept_quest_device(device, peer)
+    }
+    fn set_quest_device_accepted(
+        &self,
+        device: &QuestDevice,
+        peer: &SpacePeer<'_>,
+    ) -> Result<(), String> {
+        self.check(&device.space_id)?;
+        self.source.set_quest_device_accepted(device, peer)
+    }
     fn compare_version_vector(&self, id: &str, peer: &[u8]) -> Result<bool, String> {
         self.check(id)?;
         self.source.compare_version_vector(id, peer)
+    }
+    fn compare_peer_vector(&self, id: &str, peer: &[u8]) -> Result<Option<bool>, String> {
+        self.check(id)?;
+        self.source.compare_peer_vector(id, peer)
+    }
+    fn export_peer_updates(&self, id: &str, peer: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        self.check(id)?;
+        self.source.export_peer_updates(id, peer)
+    }
+    fn import_peer_updates(
+        &self,
+        id: &str,
+        bytes: &[u8],
+        peer: &SpacePeer<'_>,
+    ) -> Result<Result<(), String>, String> {
+        self.check(id)?;
+        self.source.import_peer_updates(id, bytes, peer)
     }
     fn export_updates(&self, id: &str, peer: &[u8]) -> Result<Vec<u8>, String> {
         self.check(id)?;

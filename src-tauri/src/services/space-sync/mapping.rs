@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use super::UnresolvedCustomSpace;
 use crate::models::Space;
 use crate::repositories::{
-    DeviceRepository, QuestRepository, SpaceDocDataSource, SpaceMappingRepository, SpaceRepository,
+    DeviceRepository, SpaceDocDataSource, SpaceMappingRepository, SpaceRepository,
 };
 use crate::services::channel_service::CustomSpaceDescriptor;
 use crate::services::db::utc_now;
@@ -89,29 +89,6 @@ pub(super) fn create_space(
         item_order: rows.iter().map(|space| space.item_order).max().unwrap_or(0) + 1,
         created_at: utc_now(),
     })
-}
-
-pub(super) fn move_space(
-    docs: &dyn SpaceDocDataSource,
-    spaces: &SpaceRepository,
-    quests: &QuestRepository,
-    mappings: &SpaceMappingRepository,
-    from: &str,
-    to: &str,
-    name: Option<&str>,
-) -> Result<(), String> {
-    if from == to {
-        return Ok(());
-    }
-    if is_builtin_space_id(from) {
-        return Err("cannot move a built-in space to a custom space".to_string());
-    }
-    let local = spaces.get(from)?;
-    create_space(docs, spaces, to, name.unwrap_or(&local.name))?;
-    quests.move_space_quests(from, to)?;
-    mappings.move_space(from, to)?;
-    spaces.delete(from)?;
-    Ok(())
 }
 
 pub(super) fn partition_remote_mapped_spaces(

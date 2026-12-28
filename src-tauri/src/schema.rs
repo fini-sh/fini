@@ -4,6 +4,7 @@ diesel::table! {
         name       -> Text,
         item_order -> BigInt,
         created_at -> Text,
+        native_snapshot -> Nullable<Binary>,
     }
 }
 
@@ -180,6 +181,16 @@ diesel::table! {
         subject -> Text,
         frame -> Text,
         created_at -> Text,
+    }
+}
+
+diesel::table! {
+    quest_spaces (quest_id) {
+        quest_id -> Text,
+        space_id -> Text,
+        quest_number -> Text,
+        may_move -> Bool,
+        native_snapshot -> Nullable<Binary>,
     }
 }
 
