@@ -615,7 +615,6 @@ fn start_data_services(
     let local: std::sync::Arc<dyn DbDataSource> =
         std::sync::Arc::new(DieselDbDataSource::new(pool.clone()));
     let quests = std::sync::Arc::new(QuestRepository::new(docs.clone(), local.clone()));
-    quests.complete_quest_moves()?;
     let spaces = std::sync::Arc::new(SpaceRepository::new(docs.clone(), local.clone()));
     spaces.status()?;
     let reminders = std::sync::Arc::new(ReminderRepository::new(local.clone(), docs.clone()));

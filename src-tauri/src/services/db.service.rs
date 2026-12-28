@@ -52,10 +52,11 @@ impl DbPool {
             .on_acquire(&mut conn)
             .map_err(|err| err.to_string())?;
         ensure_database_schema_is_supported(&mut conn)?;
+        QuestDocsImport::check_earlier_build(&mut conn)?;
         let pending = conn
             .pending_migrations(Migrations::new(path))
             .map_err(|err| err.to_string())?;
-        if !pending.is_empty() || QuestDocsImport::has_quest_move_table(&mut conn)? {
+        if !pending.is_empty() {
             return Err(
                 "database needs startup migrations; open Fini normally before a read-only report"
                     .into(),
@@ -368,6 +369,7 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
             let result = (|| -> Result<(), String> {
                 // A waiting opener checks versions only after it gets write access.
                 ensure_database_schema_is_supported(conn)?;
+                QuestDocsImport::check_earlier_build(conn)?;
                 let fresh = FreshSchema::is_fresh(conn)?;
                 let pending = conn
                     .pending_migrations(Migrations::new(path))

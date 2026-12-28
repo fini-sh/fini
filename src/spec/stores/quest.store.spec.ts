@@ -4,6 +4,8 @@ import { createPinia, setActivePinia } from "pinia";
 import { useQuestStore, questRowKey, type Quest, type ListQuestsInput } from "../../stores/quest";
 import { onFiniEvent, FiniEventType, type FiniEvent } from "../../stores/device.store";
 import { Deleted, EditScope, QuestOrder, QuestStatus } from "../../utils/quest";
+import { useQuestMenu } from "../../composables/useQuestMenu";
+import { useToast } from "../../composables/useToast";
 
 const mockQuestInvoke = jest.fn();
 jest.mock("@tauri-apps/api/core", () => ({
@@ -70,6 +72,44 @@ beforeEach(() => {
 });
 
 describe("quest store description writes and events (ADR-0014 Step 8)", () => {
+  it("keeps the quest list and menu ready when Fini cannot move a quest", async () => {
+    const store = useQuestStore();
+    const original = baseQuest();
+    const other = baseQuest({ id: "q2", space_id: "space-2" });
+    await listQuests(store, [original, other]);
+    const { items } = useQuestMenu(original);
+    const move = items.value.find((item) => item.label === "Move to space")
+      ?.children?.find((item) => item.label === "space-2")?.action;
+    const message = "Fini cannot move this quest.";
+    mockQuestInvoke.mockRejectedValueOnce(message).mockResolvedValueOnce([original]).mockResolvedValueOnce(null);
+
+    expect(move).toBeDefined();
+    await expect(Promise.resolve(move?.())).resolves.toBeUndefined();
+
+    expect(invoke).toHaveBeenCalledWith("quest_update", { id: "q1", input: { space_id: "space-2" }, spaceId: "1" });
+    expect(store.ready).toBe(true);
+    expect(store.error).toBeNull();
+    expect(store.quests).toEqual(expect.arrayContaining([original, other]));
+    expect(useToast().toasts.value).toEqual([expect.objectContaining({ type: "error", message })]);
+
+    mockQuestInvoke.mockResolvedValueOnce(original);
+    await items.value.find((item) => item.label === "Complete")?.action?.();
+    expect(invoke).toHaveBeenCalledWith("quest_update", { id: "q1", input: { status: QuestStatus.Completed }, spaceId: "1" });
+  });
+
+  it("shows the read error if the list read after a rejected move fails", async () => {
+    const store = useQuestStore();
+    await listQuests(store, [baseQuest()]);
+    const message = "Fini cannot move this quest.";
+    mockQuestInvoke.mockRejectedValueOnce(message).mockRejectedValueOnce("Cannot read quests.");
+
+    await expect(store.updateQuest("q1", { space_id: "space-2" })).rejects.toBe(message);
+
+    expectAffectedRead("q1");
+    expect(store.ready).toBe(false);
+    expect(store.error).toBe("Cannot read quests.");
+  });
+
   it("reads the full list after lost events even when only some quest IDs remain", async () => {
     const store = useQuestStore();
     await listQuests(store, [baseQuest(), baseQuest({ id: "removed" })]);

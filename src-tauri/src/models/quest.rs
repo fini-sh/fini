@@ -297,6 +297,23 @@ impl Quest {
 }
 
 impl QuestUpdatePatch {
+    pub fn is_quest_space(&self) -> bool {
+        self.input.space_id.is_some()
+            && self.input.title.is_none()
+            && self.input.status.is_none()
+            && self.input.energy.is_none()
+            && self.input.priority.is_none()
+            && self.input.description.is_none()
+            && self.input.due.is_none()
+            && self.input.due_time.is_none()
+            && self.input.repeat_rule.is_none()
+            && self.input.is_checklist.is_none()
+            && matches!(self.description, QuestFieldPatch::Unchanged)
+            && matches!(self.due, QuestFieldPatch::Unchanged)
+            && matches!(self.due_time, QuestFieldPatch::Unchanged)
+            && matches!(self.repeat_rule, QuestFieldPatch::Unchanged)
+    }
+
     /// The fields of `input`; the clearable fields stay as they are.
     pub fn unchanged(input: UpdateQuestInput) -> Self {
         Self {

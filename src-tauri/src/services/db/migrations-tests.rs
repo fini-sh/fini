@@ -686,6 +686,559 @@ fn quest_documents_keep_updates_after_an_interruption() {
 }
 
 #[test]
+fn migration_33_keeps_shared_quest_edits() {
+    use crate::models::ChannelKind;
+    use crate::repositories::space_doc_data_source::SpacePeer;
+    use crate::repositories::{DbDataSource, DieselDbDataSource, QuestRepository};
+    use crate::services::db::DbPool;
+    use loro::{ExportMode, LoroDoc};
+    use std::sync::Arc;
+
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let profiles = dirs.each_ref().map(|dir| {
+        let path = dir.path().join("fini.db");
+        let mut conn = open_prior_db(&path, "00000000000031");
+        conn.batch_execute(
+            "INSERT INTO quests (id, space_id, title) VALUES ('shared', '1', 'First title');
+             INSERT INTO quests (id, space_id, title) VALUES ('unknown', '2', 'Old quest');
+             INSERT INTO paired_devices (peer_device_id, display_name, paired_at, endpoint_id)
+                VALUES ('peer', 'Peer', '2025-01-01T00:00:00Z', 'peer-key');
+             INSERT INTO pair_space_mappings (peer_device_id, space_id, enabled_at, last_synced_at)
+                VALUES ('peer', '1', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+             INSERT INTO channels (device_id, channel_kind, enabled, configured_at)
+                VALUES ('peer', 'network', 1, '2025-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        conn.run_pending_migrations(super::Migrations::new(&path).through_space_docs())
+            .unwrap();
+        let file = dir.path().join("spaces/2/snapshot.bin");
+        let doc = LoroDoc::new();
+        doc.import(&std::fs::read(&file).unwrap()).unwrap();
+        doc.get_map("quests")
+            .ensure_mergeable_map("unknown")
+            .unwrap()
+            .insert("deleted_at", "2000-01-01T00:00:00Z")
+            .unwrap();
+        std::fs::write(file, doc.export(ExportMode::Snapshot).unwrap()).unwrap();
+        drop(conn);
+        path
+    });
+    std::fs::copy(
+        dirs[0].path().join("spaces/1/snapshot.bin"),
+        dirs[1].path().join("spaces/1/snapshot.bin"),
+    )
+    .unwrap();
+    let [(db_a, a), (db_b, b)] = profiles.each_ref().map(|path| {
+        let db: Arc<dyn DbDataSource> =
+            Arc::new(DieselDbDataSource::new(DbPool::open_for_test(path)));
+        let docs = Arc::new(LoroSpaceDocDataSource::new(path.parent().unwrap()).unwrap());
+        docs.set_local_data(db.clone());
+        (db, docs)
+    });
+    let a_rows = db_a.read(|db| db.quest_spaces(Some("1"))).unwrap();
+    let b_rows = db_b.read(|db| db.quest_spaces(Some("1"))).unwrap();
+    assert_eq!(a_rows.len(), 1);
+    assert_eq!(a_rows, b_rows);
+    assert!(!a_rows[0].3);
+    for (db, docs) in [(&db_a, &a), (&db_b, &b)] {
+        let quests = QuestRepository::new(docs.clone(), db.clone());
+        let old = quests.find_stored("unknown").unwrap().unwrap();
+        assert!(old.deleted_at.is_some());
+        assert!(quests.purge().unwrap().is_empty());
+        assert_eq!(quests.find_stored("unknown").unwrap(), Some(old));
+    }
+
+    let peer = SpacePeer {
+        device_id: "peer",
+        key: "peer-key",
+        kind: ChannelKind::Network,
+        local_key: "local-key",
+    };
+    let exchange = |from: &LoroSpaceDocDataSource, to: &LoroSpaceDocDataSource| {
+        let vector = to.version_vector("1").unwrap();
+        let (version, bytes) = from.export_peer_updates("1", &vector).unwrap();
+        assert!(!bytes.is_empty());
+        assert!(from
+            .record_space_device(
+                "1",
+                &version,
+                peer.device_id,
+                peer.key,
+                peer.kind,
+                peer.local_key,
+            )
+            .unwrap());
+        to.import_peer_updates("1", &bytes, &peer).unwrap().unwrap();
+    };
+    let mut quest = a.get_quest("shared").unwrap().unwrap();
+    quest.title = "New title".into();
+    a.update_quest("1", &quest).unwrap();
+    exchange(&a, &b);
+    let mut quest = b.get_quest("shared").unwrap().unwrap();
+    assert_eq!(quest.title, "New title");
+    quest.description = Some("A note".into());
+    b.update_quest("1", &quest).unwrap();
+    exchange(&b, &a);
+    assert_eq!(a.get_quest("shared").unwrap(), Some(quest));
+    assert!(b
+        .compare_peer_vector("1", &a.version_vector("1").unwrap())
+        .unwrap()
+        .unwrap());
+    assert_eq!(db_a.read(|db| db.quest_spaces(Some("1"))).unwrap(), a_rows);
+    assert_eq!(db_b.read(|db| db.quest_spaces(Some("1"))).unwrap(), a_rows);
+}
+
+#[test]
+fn read_selected_space_status() {
+    use crate::models::{ListQuestsInput, QuestFilter, UpdateSpaceInput};
+    use crate::repositories::{
+        DbDataSource, DieselDbDataSource, QuestRepository, SpaceLoadState, SpaceRepository,
+    };
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = super::DbPool::open_for_test(&dir.path().join("fini.db"));
+    let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(pool));
+    let docs = Arc::new(LoroSpaceDocDataSource::new(dir.path()).unwrap());
+    let spaces = SpaceRepository::new(docs, db.clone());
+    spaces
+        .update(
+            "1",
+            UpdateSpaceInput {
+                name: Some("Home".into()),
+                item_order: None,
+            },
+        )
+        .unwrap();
+
+    let docs = Arc::new(LoroSpaceDocDataSource::new(dir.path()).unwrap());
+    let quests = QuestRepository::new(docs.clone(), db);
+    assert!(matches!(
+        docs.space_status("1").unwrap().state,
+        SpaceLoadState::Unloaded
+    ));
+    let input = ListQuestsInput {
+        filter: QuestFilter {
+            space_ids: vec!["1".into()],
+            ..QuestFilter::default()
+        },
+        ..ListQuestsInput::default()
+    };
+    assert!(quests.list(input).unwrap().is_empty());
+    let status = docs.space_status("1").unwrap();
+    assert!(matches!(status.state, SpaceLoadState::Ready));
+    assert_eq!(status.name.as_deref(), Some("Home"));
+    assert!(matches!(
+        docs.space_status("3").unwrap().state,
+        SpaceLoadState::Unloaded
+    ));
+}
+
+#[test]
+fn read_space_status_after_rollback() {
+    use crate::models::CreateSpaceInput;
+    use crate::repositories::{DbDataSource, DieselDbDataSource, LocalWrite, SpaceRepository};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = super::DbPool::open_for_test(&dir.path().join("fini.db"));
+    let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(pool));
+    let docs = Arc::new(LoroSpaceDocDataSource::new(dir.path()).unwrap());
+    let spaces = SpaceRepository::new(docs.clone(), db.clone());
+    let space = spaces
+        .create(CreateSpaceInput {
+            name: "Home".into(),
+            item_order: 4,
+        })
+        .unwrap();
+    let id = &space.id;
+    assert_eq!(docs.space_status(id).unwrap().name.as_deref(), Some("Home"));
+
+    let result: Result<(), _> = db.write_transaction(|db| {
+        docs.update_space_in(id, "Office", db)?;
+        assert_eq!(docs.space_in(id, db)?.name, "Office");
+        assert_eq!(docs.space_status(id)?.name.as_deref(), Some("Home"));
+        db.write(LocalWrite::DeleteSpace(id.clone()))?;
+        assert!(docs.space_in(id, db).is_err());
+        assert_eq!(docs.space_status(id)?.name.as_deref(), Some("Home"));
+        Err("Cancel the space changes".into())
+    });
+    assert_eq!(result.unwrap_err(), "Cancel the space changes");
+    assert_eq!(docs.space_status(id).unwrap().name.as_deref(), Some("Home"));
+    assert_eq!(spaces.get(id).unwrap().name, "Home");
+    assert!(spaces.delete(id).unwrap().is_empty());
+    assert!(spaces.status().unwrap().iter().all(|row| &row.id != id));
+}
+
+#[test]
+fn read_space_status_after_old_session() {
+    use crate::models::UpdateSpaceInput;
+    use crate::repositories::{DbDataSource, DieselDbDataSource, SpaceRepository};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = super::DbPool::open(&dir.path().join("fini.db")).unwrap();
+    let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(pool));
+    let docs = Arc::new(LoroSpaceDocDataSource::new(dir.path()).unwrap());
+    let spaces = SpaceRepository::new(docs.clone(), db.clone());
+    db.read(|old| {
+        assert_eq!(docs.space_in("1", old)?.name, "Personal");
+        spaces.update(
+            "1",
+            UpdateSpaceInput {
+                name: Some("Home".into()),
+                item_order: None,
+            },
+        )?;
+        assert_eq!(docs.space_status("1")?.name.as_deref(), Some("Home"));
+        assert_eq!(docs.space_in("1", old)?.name, "Personal");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        docs.space_status("1").unwrap().name.as_deref(),
+        Some("Home")
+    );
+}
+
+#[test]
+fn retry_space_status_after_invalid_snapshot() {
+    use crate::models::UpdateSpaceInput;
+    use crate::repositories::{
+        DbDataSource, DieselDbDataSource, LocalWrite, SpaceLoadState, SpaceRepository,
+    };
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = super::DbPool::open_for_test(&dir.path().join("fini.db"));
+    let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(pool));
+    let docs = Arc::new(LoroSpaceDocDataSource::new(dir.path()).unwrap());
+    let spaces = SpaceRepository::new(docs.clone(), db.clone());
+    let space = spaces
+        .update(
+            "1",
+            UpdateSpaceInput {
+                name: Some("Home".into()),
+                item_order: None,
+            },
+        )
+        .unwrap();
+    let bytes = db.read(|db| db.space_snapshot("1")).unwrap().unwrap();
+    let wrong = std::fs::read(dir.path().join("spaces/2/snapshot.bin")).unwrap();
+    db.write_transaction(|db| db.write(LocalWrite::SpaceSnapshot(space.clone(), wrong)))
+        .unwrap();
+
+    let error = "space document format or id does not match";
+    assert!(spaces.list_quests("1").unwrap_err().contains(error));
+    let status = docs.space_status("1").unwrap();
+    assert!(matches!(status.state, SpaceLoadState::Failed));
+    assert!(status.name.is_none());
+    assert!(status.error.unwrap().contains(error));
+    assert!(spaces.start("1").unwrap_err().contains(error));
+    assert!(matches!(
+        docs.space_status("2").unwrap().state,
+        SpaceLoadState::Unloaded
+    ));
+
+    db.write_transaction(|db| db.write(LocalWrite::SpaceSnapshot(space, bytes)))
+        .unwrap();
+    std::fs::remove_file(dir.path().join("spaces/1/snapshot.bin")).unwrap();
+    spaces.start("1").unwrap();
+    assert_eq!(
+        docs.space_status("1").unwrap().name.as_deref(),
+        Some("Home")
+    );
+    docs.close();
+    let status = docs.space_status("1").unwrap();
+    assert!(matches!(status.state, SpaceLoadState::Failed));
+    assert_eq!(status.error.as_deref(), Some("space source is closed"));
+    assert!(spaces.start("1").is_err());
+}
+
+#[test]
+fn read_space_status_during_snapshot_read() {
+    use crate::repositories::{
+        DbDataSource, DbSession, DieselDbDataSource, SpaceLoadState, SpaceRepository,
+    };
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    struct DbWithReadWait {
+        db: DieselDbDataSource,
+        wait: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    }
+
+    impl DbDataSource for DbWithReadWait {
+        fn read_session(
+            &self,
+            work: &mut dyn FnMut(&mut dyn DbSession) -> Result<(), String>,
+        ) -> Result<(), String> {
+            let mut wait = self.wait.lock().unwrap().take();
+            self.db.read_session(&mut |db| {
+                if let Some((entered, release)) = wait.take() {
+                    assert!(db.space_snapshot("1")?.is_none());
+                    entered.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                work(db)
+            })
+        }
+
+        fn write_session(
+            &self,
+            work: &mut dyn FnMut(&mut dyn DbSession) -> Result<(), String>,
+        ) -> Result<(), String> {
+            self.db.write_session(work)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (entered, read) = mpsc::channel();
+    let (release, done) = mpsc::channel();
+    let pool = super::DbPool::open(&dir.path().join("fini.db")).unwrap();
+    let db = Arc::new(DbWithReadWait {
+        db: DieselDbDataSource::new(pool),
+        wait: Mutex::new(Some((entered, done))),
+    });
+    let docs = Arc::new(LoroSpaceDocDataSource::new(dir.path()).unwrap());
+    let spaces = SpaceRepository::new(docs.clone(), db);
+    let load = std::thread::spawn({
+        let docs = docs.clone();
+        move || docs.start_space("1")
+    });
+    read.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (send, receive) = mpsc::channel();
+    let catalog = std::thread::spawn(move || send.send(spaces.status()).unwrap());
+    let status = receive.recv_timeout(Duration::from_secs(5));
+    release.send(()).unwrap();
+    load.join().unwrap().unwrap();
+    catalog.join().unwrap();
+    let status = status.unwrap().unwrap();
+    assert!(status
+        .iter()
+        .any(|row| row.id == "1" && matches!(row.state, SpaceLoadState::Loading)));
+    assert!(status
+        .iter()
+        .any(|row| row.id == "3" && matches!(row.state, SpaceLoadState::Unloaded)));
+    assert_eq!(
+        docs.space_status("1").unwrap().name.as_deref(),
+        Some("Personal")
+    );
+}
+
+#[test]
+fn read_peer_quest_after_local_space_deletion() {
+    use crate::models::{ChannelKind, Space};
+    use crate::repositories::space_doc_data_source::{QuestDevice, SpacePeer};
+    use crate::repositories::{
+        DbDataSource, DeviceRepository, DieselDbDataSource, LocalWrite, SpaceRepository,
+    };
+    use crate::services::db::DbPool;
+
+    for read_file in [false, true] {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let [(source_db, source, source_spaces), (target_db, target, target_spaces)] =
+            dirs.each_ref().map(|dir| {
+                let db: std::sync::Arc<dyn DbDataSource> = std::sync::Arc::new(
+                    DieselDbDataSource::new(DbPool::open_for_test(&dir.path().join("fini.db"))),
+                );
+                let docs = std::sync::Arc::new(LoroSpaceDocDataSource::new(dir.path()).unwrap());
+                let spaces = SpaceRepository::new(docs.clone(), db.clone());
+                (db, docs, spaces)
+            });
+        let space = Space {
+            id: "peer-space".into(),
+            name: "Peer space".into(),
+            item_order: 4,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        source_spaces.create_space(&space).unwrap();
+        target_spaces.create_space(&space).unwrap();
+        let input: crate::models::CreateQuestInput = serde_json::from_value(
+            serde_json::json!({"title": "Peer title", "space_id": space.id}),
+        )
+        .unwrap();
+        let quests = crate::repositories::QuestRepository::new(source.clone(), source_db);
+        let quest = quests.create(input).unwrap();
+        let peer = SpacePeer {
+            device_id: "peer",
+            key: "peer-key",
+            kind: ChannelKind::Network,
+            local_key: "local-key",
+        };
+        let target_path = dirs[1].path();
+        let mut conn =
+            SqliteConnection::establish(target_path.join("fini.db").to_str().unwrap()).unwrap();
+        conn.batch_execute(
+            "INSERT INTO paired_devices (peer_device_id, display_name, paired_at, endpoint_id)
+                VALUES ('peer', 'Peer', '2026-01-01T00:00:00Z', 'peer-key');
+             INSERT INTO channels (device_id, channel_kind, enabled, configured_at)
+                VALUES ('peer', 'network', 1, '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        let mappings = crate::repositories::SpaceMappingRepository::new(target_db.clone());
+        mappings
+            .start(peer.device_id, std::slice::from_ref(&space.id))
+            .unwrap();
+        let bytes = source.export_updates(&space.id, &[]).unwrap();
+        target
+            .import_peer_updates(&space.id, &bytes, &peer)
+            .unwrap()
+            .unwrap();
+        let rows = target_db
+            .read(|db| db.quest_spaces(Some(&space.id)))
+            .unwrap();
+        let [(_, _, number, _)] = rows.as_slice() else {
+            panic!("The peer must have one quest in the space.");
+        };
+        assert!(target
+            .accept_quest_device(
+                &QuestDevice {
+                    device_id: peer.device_id.into(),
+                    quest_id: quest.id.clone(),
+                    space_id: space.id.clone(),
+                    quest_number: number.clone(),
+                },
+                &peer
+            )
+            .unwrap());
+        let mut edited = quest.clone();
+        edited.title = "Local title".into();
+        target.update_quest(&space.id, &edited).unwrap();
+        let target_before = target.version_vector(&space.id).unwrap();
+        let snapshot = target_db
+            .read(|db| db.quest_snapshot(&quest.id))
+            .unwrap()
+            .unwrap();
+        let path = target_path
+            .join("quests")
+            .join(&quest.id)
+            .join("updates/old.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &snapshot).unwrap();
+        if read_file {
+            diesel::update(crate::schema::quest_spaces::table.find(&quest.id))
+                .set(crate::schema::quest_spaces::native_snapshot.eq::<Option<Vec<u8>>>(None))
+                .execute(&mut conn)
+                .unwrap();
+        }
+        target
+            .import_peer_updates(&space.id, &bytes, &peer)
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.get_quest(&quest.id).unwrap(), Some(edited.clone()));
+        assert_eq!(target.version_vector(&space.id).unwrap(), target_before);
+        let other = crate::repositories::QuestRepository::new(target.clone(), target_db.clone());
+        let other = other
+            .create(
+                serde_json::from_value(
+                    serde_json::json!({"title": "Other quest", "space_id": "1"}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let other_before = target.version_vector("1").unwrap();
+
+        conn.batch_execute(
+            "CREATE TABLE keep_space (id TEXT REFERENCES spaces(id) DEFERRABLE INITIALLY DEFERRED);
+             INSERT INTO keep_space VALUES ('peer-space');",
+        )
+        .unwrap();
+        let error = target_spaces.delete(&space.id).unwrap_err();
+        assert!(error.contains("FOREIGN KEY"), "{error}");
+        assert_eq!(target.get_quest(&quest.id).unwrap(), Some(edited));
+        assert_eq!(target.version_vector(&space.id).unwrap(), target_before);
+        assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+        conn.batch_execute("DROP TABLE keep_space;").unwrap();
+
+        assert_eq!(target_spaces.delete(&space.id).unwrap().len(), 1);
+        assert!(target.get_quest(&quest.id).unwrap().is_none());
+        target_spaces.create_space(&space).unwrap();
+        assert!(target
+            .import_peer_updates(&space.id, &bytes, &peer)
+            .unwrap()
+            .is_err());
+        mappings
+            .start(peer.device_id, std::slice::from_ref(&space.id))
+            .unwrap();
+
+        let target_before = target.version_vector(&space.id).unwrap();
+        let devices = DeviceRepository::new(target_db.clone());
+        let changed_peer = SpacePeer {
+            key: "other-key",
+            ..peer
+        };
+        devices
+            .update(peer.device_id, "Peer", Some(changed_peer.key))
+            .unwrap();
+        assert_eq!(
+            target
+                .import_peer_updates(&space.id, &bytes, &changed_peer)
+                .unwrap()
+                .unwrap_err(),
+            "The peer cannot add this quest again."
+        );
+        devices
+            .update(peer.device_id, "Peer", Some(peer.key))
+            .unwrap();
+
+        let mut changed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        changed[3][0][1] = serde_json::Value::String(uuid::Uuid::new_v4().to_string());
+        let changed = serde_json::to_vec(&changed).unwrap();
+        assert_eq!(
+            target
+                .import_peer_updates(&space.id, &changed, &peer)
+                .unwrap()
+                .unwrap_err(),
+            "The peer cannot add this quest again."
+        );
+
+        let removed = format!("quest.removed.{}", quest.id);
+        target_db
+            .write_transaction(|db| db.write(LocalWrite::Setting(removed.clone(), "1".into())))
+            .unwrap();
+        target
+            .import_peer_updates(&space.id, &bytes, &peer)
+            .unwrap()
+            .unwrap();
+        assert!(target.get_quest(&quest.id).unwrap().is_none());
+        diesel::delete(crate::schema::settings::table.find(&removed))
+            .execute(&mut conn)
+            .unwrap();
+        conn.batch_execute(
+            "CREATE TABLE keep_space (id TEXT REFERENCES spaces(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER keep_quest AFTER INSERT ON quest_spaces WHEN NEW.space_id = 'peer-space'
+             BEGIN INSERT INTO keep_space VALUES (NEW.quest_id); END;",
+        )
+        .unwrap();
+        let error = target
+            .import_peer_updates(&space.id, &bytes, &peer)
+            .unwrap_err();
+        assert!(error.contains("FOREIGN KEY"), "{error}");
+        assert!(target.get_quest(&quest.id).unwrap().is_none());
+        assert_eq!(target.version_vector(&space.id).unwrap(), target_before);
+        assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+        conn.batch_execute("DROP TRIGGER keep_quest; DROP TABLE keep_space;")
+            .unwrap();
+
+        if read_file {
+            std::fs::write(&path, b"Invalid quest document").unwrap();
+        }
+        target
+            .import_peer_updates(&space.id, &bytes, &peer)
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.get_quest(&quest.id).unwrap(), Some(quest));
+        assert_eq!(
+            target.version_vector(&space.id).unwrap(),
+            source.version_vector(&space.id).unwrap()
+        );
+        assert_eq!(target.get_quest(&other.id).unwrap(), Some(other));
+        assert_eq!(target.version_vector("1").unwrap(), other_before);
+    }
+}
+
+#[test]
 fn migration_33_keeps_changed_source_and_output_files() {
     use super::space_docs_import::QuestDocsImport;
     for change in [

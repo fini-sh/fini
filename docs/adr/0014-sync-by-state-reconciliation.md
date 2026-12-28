@@ -14,14 +14,21 @@ of the main branch on the day this record was written.
 The original options and decisions below retain the reasoning from that
 discussion. Later approved decisions refine the design:
 
-- Loro owns shared spaces and quests. SQLite remains the store for
-  device-local data; the original removal of all SQLite in D1 is superseded.
+- Loro holds space metadata and quest content. SQLite holds device data and
+  current quest placement. The decision in D1 to remove SQLite no longer
+  applies.
 - Each document writer gets a random Loro peer id at each process start.
   The CLI writes durable update files; the app imports them and owns peer
   sync and compaction. The stored app/CLI ids and CLI file lock in D10 and
   D11 are superseded.
-- A move creates a new quest id in the destination and remaps local
-  references. The source remains a deletion record for sync.
+- An earlier change to D2 gave a moved quest a new ID, changed local
+  references, and kept a deletion record in the source space.
+  [ADR-0015](0015-separate-quest-documents.md)
+  replaces that rule and the original move rule in D2. A space stays the unit
+  that a pair maps. Each quest has its own document and keeps its ID on a move.
+- Devices still compare version vectors as in D3. They use a new session
+  version and send space metadata with one entry for each quest. See
+  [Peer updates](../architecture/data.md#peer-updates) for the current format.
 - The editor-only restriction in D8 is superseded for checklist ticks on
   the collapsed Focus card. A repeating quest's tick changes its shown day.
 - Interrupted migration recovery uses durable ownership and exact file
@@ -321,10 +328,16 @@ own delete-set protocol and keeps no history.
 
 ### D2 — One space doc for each space
 
+For the change to quest storage and moves, see
+[Later design decisions](#later-design-decisions).
+
 A space is the unit that a pair maps. A move of a quest to another space is a
 soft delete in one space doc and a create in the other.
 
 ### D3 — Sync
+
+For the change to the session version and exchanged data, see
+[Later design decisions](#later-design-decisions).
 
 Over the iroh session (`fini/sync/7`), each device sends its version vector
 for each mapped space, and each side sends the edits that the other lacks

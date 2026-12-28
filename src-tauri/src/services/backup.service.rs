@@ -37,7 +37,7 @@ const MANIFEST_NAME: &str = "manifest.json";
 const BACKUP_DB_NAME: &str = "fini-backup.sqlite";
 const SNAPSHOT_NAME: &str = "snapshot.bin";
 const BACKUP_FORMAT: &str = "fini-backup";
-const BACKUP_VERSION: u32 = 5;
+const BACKUP_VERSION: u32 = 6;
 const BUILTIN_SPACE_IDS: [&str; 3] = ["1", "2", "3"];
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -269,32 +269,40 @@ pub fn export_backup(
         return Err("select at least one space to export".to_string());
     }
     let selected = ids.iter().collect::<HashSet<_>>();
-    let mut selected_spaces = repository
-        .list()?
-        .into_iter()
-        .filter(|space| selected.contains(&space.id))
-        .collect::<Vec<_>>();
-    if selected_spaces.len() != selected.len() {
-        return Err("one or more selected spaces were not found".to_string());
-    }
-    let mut snapshots = BTreeMap::new();
-    let mut quest_ids = HashSet::new();
-    let mut quest_count = 0;
-    let mut mark_count = 0;
-    for space in &mut selected_spaces {
-        // The adapter rejects snapshots that would omit pending dependency bytes.
-        let bytes = repository.export_snapshot(&space.id)?;
-        let (captured, quests, marks) = repository.import_snapshot(&space.id, &bytes)?;
-        // Document metadata must describe these bytes, not an earlier list read.
-        // The order is device data and is not part of the snapshot.
-        space.name = captured.name;
-        space.created_at = captured.created_at;
-        quest_count += quests.len();
-        mark_count += marks.len();
-        quest_ids.extend(quests.into_iter().map(|quest| quest.id));
-        snapshots.insert(space.id.clone(), bytes);
-    }
-    let (local_reminders, local_focus, local_snoozes) = repository.local_data().read(|db| {
+    let (
+        selected_spaces,
+        snapshots,
+        quest_count,
+        mark_count,
+        local_reminders,
+        local_focus,
+        local_snoozes,
+    ) = repository.local_data().read(|db| {
+        let mut selected_spaces = db
+            .list_spaces()?
+            .into_iter()
+            .filter(|space| selected.contains(&space.id))
+            .collect::<Vec<_>>();
+        if selected_spaces.len() != selected.len() {
+            return Err("one or more selected spaces were not found".to_string());
+        }
+        let mut snapshots = BTreeMap::new();
+        let mut quest_ids = HashSet::new();
+        let mut mark_count = 0;
+        for space in &mut selected_spaces {
+            let bytes = repository.export_backup_snapshot(&space.id, db)?;
+            let (captured, quests, marks) =
+                LoroSpaceDocDataSource::import_backup_snapshot(&space.id, &bytes)?;
+            space.name = captured.name;
+            space.created_at = captured.created_at;
+            mark_count += marks.len();
+            for quest in quests {
+                if !quest_ids.insert(quest.id) {
+                    return Err("The backup has the same quest in two spaces.".into());
+                }
+            }
+            snapshots.insert(space.id.clone(), bytes);
+        }
         let reminders = db
             .list_reminders()?
             .into_iter()
@@ -305,6 +313,10 @@ pub fn export_backup(
             .map(|row| row.id.clone())
             .collect::<HashSet<_>>();
         Ok((
+            selected_spaces,
+            snapshots,
+            quest_ids.len(),
+            mark_count,
             reminders,
             db.list_focus_history()?
                 .into_iter()
@@ -863,7 +875,7 @@ fn open_zip(path: &Path) -> Result<Archive, String> {
     };
     validate_manifest(&manifest)?;
     let mut expected = HashSet::from([MANIFEST_NAME.to_string(), BACKUP_DB_NAME.to_string()]);
-    if matches!(manifest.version, 4 | BACKUP_VERSION) {
+    if matches!(manifest.version, 4 | 5 | BACKUP_VERSION) {
         for space in &manifest.spaces {
             expected.insert(format!("spaces/{}/{SNAPSHOT_NAME}", space.id));
         }
@@ -907,7 +919,7 @@ fn open_zip(path: &Path) -> Result<Archive, String> {
             archive.marks.push((space, mark));
         }
     } else {
-        let decoder = (archive.manifest.version == BACKUP_VERSION)
+        let decoder = (archive.manifest.version == 5)
             .then(|| LoroSpaceDocDataSource::new(&archive._folder.0))
             .transpose()?;
         let rows = spaces::table
@@ -921,9 +933,12 @@ fn open_zip(path: &Path) -> Result<Archive, String> {
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)
                 .map_err(|error| error.to_string())?;
-            let (mut space, quests, marks) = match &decoder {
-                Some(decoder) => decoder.import_snapshot(&declared.id, &bytes),
-                None => Archive::import_space_snapshot(&declared.id, &bytes),
+            let (mut space, quests, marks) = match (archive.manifest.version, &decoder) {
+                (BACKUP_VERSION, _) => {
+                    LoroSpaceDocDataSource::import_backup_snapshot(&declared.id, &bytes)
+                }
+                (_, Some(decoder)) => decoder.import_snapshot(&declared.id, &bytes),
+                _ => Archive::import_space_snapshot(&declared.id, &bytes),
             }?;
             let row = rows
                 .iter()
@@ -991,6 +1006,9 @@ fn open_zip(path: &Path) -> Result<Archive, String> {
         .iter()
         .map(|quest| quest.id.as_str())
         .collect::<HashSet<_>>();
+    if archive.manifest.version == BACKUP_VERSION && quest_ids.len() != archive.quests.len() {
+        return Err("The backup has the same quest in two spaces.".into());
+    }
     if archive
         .local_reminders
         .iter()
@@ -1018,7 +1036,7 @@ fn open_zip(path: &Path) -> Result<Archive, String> {
 }
 
 fn validate_manifest(manifest: &BackupManifest) -> Result<(), String> {
-    if manifest.format != BACKUP_FORMAT || !matches!(manifest.version, 3 | 4 | BACKUP_VERSION) {
+    if manifest.format != BACKUP_FORMAT || !matches!(manifest.version, 3 | 4 | 5 | BACKUP_VERSION) {
         return Err("unsupported backup format or version".to_string());
     }
     let mut ids = HashSet::new();
@@ -1246,7 +1264,7 @@ mod tests {
     use crate::services::db::DbPool;
     use std::sync::{Arc, Mutex};
 
-    /// Change the doc after the repository reads metadata, before it exports bytes.
+    /// Change the space after the database read ends, before the archive is written.
     struct RenameDbDataSource {
         db: Arc<dyn DbDataSource>,
         docs: Arc<dyn SpaceDocDataSource>,
@@ -1259,10 +1277,8 @@ mod tests {
             work: &mut dyn FnMut(&mut dyn DbSession) -> Result<(), String>,
         ) -> Result<(), String> {
             self.db.read_session(work)?;
-            if let Some(space) = self.space.lock().unwrap().take() {
-                self.docs.update_space(&space)?;
-            }
-            Ok(())
+            let space = self.space.lock().unwrap().take().unwrap();
+            self.docs.update_space(&space)
         }
 
         fn write_session(
@@ -1274,7 +1290,7 @@ mod tests {
     }
 
     #[test]
-    fn export_uses_captured_metadata_when_a_space_changes_after_list() {
+    fn export_uses_captured_metadata_when_a_space_changes_after_read() {
         let folder = ArchiveFolder::new("captured-metadata-test").unwrap();
         let docs: Arc<dyn SpaceDocDataSource> =
             Arc::new(LoroSpaceDocDataSource::new(&folder.0).unwrap());
@@ -1289,32 +1305,47 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_string(),
         };
         spaces.create_space(&original).unwrap();
-        let captured = Space {
-            name: "Captured".to_string(),
+        let quests = QuestRepository::new(docs.clone(), db.clone());
+        let quest = quests
+            .create(
+                serde_json::from_value(serde_json::json!({
+                    "space_id": original.id,
+                    "title": "Backup quest",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let renamed = Space {
+            name: "Renamed".to_string(),
             created_at: "2026-02-01T00:00:00Z".to_string(),
             ..original.clone()
         };
         let racing = SpaceRepository::new(
             docs.clone(),
             Arc::new(RenameDbDataSource {
-                db,
+                db: db.clone(),
                 docs: docs.clone(),
-                space: Mutex::new(Some(captured.clone())),
+                space: Mutex::new(Some(renamed.clone())),
             }),
         );
         let path = folder.0.join("backup.zip");
         let exported = export_backup(&racing, &path, std::slice::from_ref(&original.id)).unwrap();
-        assert_eq!(exported.manifest.spaces[0].name, captured.name);
+        docs.set_local_data(db);
+        assert_eq!(spaces.get(&original.id).unwrap(), renamed);
+        assert_eq!(exported.manifest.spaces[0].name, original.name);
 
         // A later rename must not change any metadata in the archive.
         docs.update_space(&Space {
             name: "After".to_string(),
-            ..captured.clone()
+            ..renamed
         })
         .unwrap();
         assert!(open_backup(&path).unwrap().valid);
         let archive = open_zip(&path).unwrap();
-        assert_eq!(archive.spaces, vec![captured.clone()]);
+        assert_eq!(archive.spaces, vec![original.clone()]);
+        assert_eq!(archive.manifest.spaces.len(), 1);
+        let declared = &archive.manifest.spaces[0];
+        assert_eq!(archive.manifest.counts.quests, 1);
         let mut conn =
             SqliteConnection::establish(path_str(&archive._folder.0.join(BACKUP_DB_NAME)).unwrap())
                 .unwrap();
@@ -1322,7 +1353,19 @@ mod tests {
             .select(Space::as_select())
             .load::<Space>(&mut conn)
             .unwrap();
-        assert_eq!(rows, vec![captured.clone()]);
+        assert_eq!(rows, vec![original.clone()]);
+        let mut zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        zip.by_name(&format!("spaces/{}/{SNAPSHOT_NAME}", original.id))
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let (space, quests, marks) =
+            LoroSpaceDocDataSource::import_backup_snapshot(&original.id, &bytes).unwrap();
+        assert_eq!((&declared.id, &declared.name), (&space.id, &space.name));
+        assert_eq!(space.created_at, rows[0].created_at);
+        assert_eq!(quests, vec![quest.clone()]);
+        assert!(marks.is_empty());
 
         let target_folder = ArchiveFolder::new("captured-metadata-import-test").unwrap();
         let target_docs: Arc<dyn SpaceDocDataSource> =
@@ -1337,7 +1380,7 @@ mod tests {
             &target_quests,
             &path,
             &[BackupSpaceMappingInput {
-                backup_space_id: captured.id.clone(),
+                backup_space_id: original.id.clone(),
                 mode: "create_new".to_string(),
                 local_space_id: None,
             }],
@@ -1345,6 +1388,7 @@ mod tests {
         )
         .unwrap();
         assert!(result.imported);
-        assert_eq!(target_spaces.get(&captured.id).unwrap(), captured);
+        assert_eq!(target_spaces.get(&original.id).unwrap(), original);
+        assert_eq!(target_quests.get(&quest.id).unwrap(), quest);
     }
 }

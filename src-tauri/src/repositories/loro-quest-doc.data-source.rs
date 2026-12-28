@@ -1,6 +1,6 @@
 use super::quest_doc_data_source::QuestEdit;
-use super::{LoroSpaceDocDataSource, QuestDocDataSource};
-use crate::models::{FocusHistoryEntry, Quest, QuestOccurrence};
+use super::{DbSession, LocalWrite, LoroSpaceDocDataSource, QuestDocDataSource};
+use crate::models::{Quest, QuestOccurrence};
 use loro::{ExportMode, Frontiers, LoroDoc, ID};
 use std::{
     collections::BTreeMap,
@@ -41,20 +41,26 @@ impl LoroQuestDocDataSource {
         Ok(path)
     }
 
-    fn read(&self, id: &str, create: bool) -> Result<LoroDoc, String> {
+    fn read(&self, id: &str, db: Option<&mut dyn DbSession>) -> Result<LoroDoc, String> {
+        self.open(id, db)?
+            .ok_or_else(|| format!("quest document is absent: {id}"))
+    }
+
+    fn open(&self, id: &str, db: Option<&mut dyn DbSession>) -> Result<Option<LoroDoc>, String> {
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err("quest source is closed".into());
         }
-        let path = self.path(id)?;
         let doc = LoroDoc::new();
-        if !path.exists() && create {
-            doc.get_map("meta")
-                .insert("id", id)
-                .map_err(|e| e.to_string())?;
-            doc.get_map("meta")
-                .insert("format", Self::FORMAT)
-                .map_err(|e| e.to_string())?;
-            return Ok(doc);
+        if let Some(db) = db {
+            if let Some(bytes) = db.quest_snapshot(id)? {
+                doc.import(&bytes).map_err(|e| e.to_string())?;
+                Self::read_contents(&doc, id, "")?;
+                return Ok(Some(doc));
+            }
+        }
+        let path = self.path(id)?;
+        if !path.exists() {
+            return Ok(None);
         }
         if !path.is_dir() {
             return Err(format!("quest document is absent: {id}"));
@@ -70,7 +76,7 @@ impl LoroQuestDocDataSource {
             .map_err(|e| e.to_string())?;
         doc.import_batch(&bytes).map_err(|e| e.to_string())?;
         Self::read_contents(&doc, id, "")?;
-        Ok(doc)
+        Ok(Some(doc))
     }
 
     pub(super) fn read_contents(
@@ -132,22 +138,56 @@ impl LoroQuestDocDataSource {
         &self,
         id: &str,
         create: bool,
+        mut db: Option<&mut dyn DbSession>,
         work: impl FnOnce(&LoroDoc) -> Result<(), String>,
     ) -> Result<(), String> {
         let _lock = self.lock.lock().map_err(|e| e.to_string())?;
-        let exists = self.path(id)?.exists();
-        let doc = self.read(id, create)?;
-        let before = if exists {
-            doc.oplog_vv()
-        } else {
-            loro::VersionVector::default()
+        let current = match &mut db {
+            Some(db) => self.open(id, Some(&mut **db))?,
+            None => self.open(id, None)?,
+        };
+        let (doc, before) = match current {
+            Some(doc) => {
+                let before = doc.oplog_vv();
+                (doc, before)
+            }
+            None if create => {
+                let doc = LoroDoc::new();
+                doc.get_map("meta")
+                    .insert("id", id)
+                    .map_err(|e| e.to_string())?;
+                doc.get_map("meta")
+                    .insert("format", Self::FORMAT)
+                    .map_err(|e| e.to_string())?;
+                (doc, loro::VersionVector::default())
+            }
+            None => return Err(format!("quest document is absent: {id}")),
         };
         work(&doc)?;
         Self::read_contents(&doc, id, "")?;
         doc.set_next_commit_message(&uuid::Uuid::new_v4().to_string());
         doc.commit();
+        self.save(id, &doc, &before, db)
+    }
+
+    fn save(
+        &self,
+        id: &str,
+        doc: &LoroDoc,
+        before: &loro::VersionVector,
+        db: Option<&mut dyn DbSession>,
+    ) -> Result<(), String> {
+        if doc.oplog_vv() == *before {
+            return Ok(());
+        }
+        if let Some(db) = db {
+            let bytes = doc
+                .export(ExportMode::Snapshot)
+                .map_err(|e| e.to_string())?;
+            return db.write(LocalWrite::QuestSnapshot(id.into(), bytes));
+        }
         let bytes = doc
-            .export(ExportMode::updates(&before))
+            .export(ExportMode::updates(before))
             .map_err(|e| e.to_string())?;
         self.publish(id, &bytes)
     }
@@ -162,12 +202,12 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
     }
-    fn get(&self, id: &str, space: &str) -> Result<Quest, String> {
+    fn get(&self, id: &str, space: &str, db: Option<&mut dyn DbSession>) -> Result<Quest, String> {
         let _lock = self.lock.lock().map_err(|e| e.to_string())?;
-        LoroSpaceDocDataSource::read_quest(&self.read(id, false)?.get_map("quest"), space, id)
+        LoroSpaceDocDataSource::read_quest(&self.read(id, db)?.get_map("quest"), space, id)
     }
-    fn create(&self, quest: &Quest) -> Result<(), String> {
-        self.update(&quest.id, true, |doc| {
+    fn create(&self, quest: &Quest, db: Option<&mut dyn DbSession>) -> Result<(), String> {
+        self.update(&quest.id, true, db, |doc| {
             let map = doc.get_map("quest");
             if map.get("title").is_some() {
                 return Err("Fini already has this quest.".into());
@@ -175,8 +215,8 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
             LoroSpaceDocDataSource::write_quest(&map, quest)
         })
     }
-    fn write(&self, quest: &Quest) -> Result<(), String> {
-        self.update(&quest.id, true, |doc| {
+    fn write(&self, quest: &Quest, db: Option<&mut dyn DbSession>) -> Result<(), String> {
+        self.update(&quest.id, true, db, |doc| {
             LoroSpaceDocDataSource::write_quest(&doc.get_map("quest"), quest)
         })
     }
@@ -185,9 +225,10 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
         id: &str,
         space: &str,
         edit: &mut QuestEdit<'_>,
-    ) -> Result<(Vec<u8>, Option<FocusHistoryEntry>), String> {
+        db: Option<&mut dyn DbSession>,
+    ) -> Result<Vec<u8>, String> {
         let _lock = self.lock.lock().map_err(|e| e.to_string())?;
-        let doc = self.read(id, false)?;
+        let doc = self.read(id, db)?;
         let before = doc.oplog_vv();
         if doc.is_shallow()
             || doc
@@ -198,7 +239,7 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
             return Err("quest document contents are incomplete".into());
         }
         let (quest, days) = Self::read_contents(&doc, id, space)?;
-        let (change, focus_history) = edit(&quest, &days)?;
+        let change = edit(&quest, &days)?;
         if change.quest_row_changed && change.quest != quest {
             LoroSpaceDocDataSource::write_quest(&doc.get_map("quest"), &change.quest)?;
         }
@@ -214,39 +255,54 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
         doc.set_next_commit_message(&uuid::Uuid::new_v4().to_string());
         doc.commit();
         if doc.oplog_vv() == before {
-            return Ok((Vec::new(), focus_history));
+            return Ok(Vec::new());
         }
-        let updates = doc
-            .export(ExportMode::updates(&before))
-            .map_err(|e| e.to_string())?;
-        Ok((updates, focus_history))
+        doc.export(ExportMode::updates(&before))
+            .map_err(|e| e.to_string())
     }
-    fn occurrences(&self, id: &str) -> Result<Vec<QuestOccurrence>, String> {
+    fn occurrences(
+        &self,
+        id: &str,
+        db: Option<&mut dyn DbSession>,
+    ) -> Result<Vec<QuestOccurrence>, String> {
         let _lock = self.lock.lock().map_err(|e| e.to_string())?;
-        Self::read_occurrences(&self.read(id, false)?, id)
+        Self::read_occurrences(&self.read(id, db)?, id)
     }
-    fn write_occurrence(&self, day: &QuestOccurrence) -> Result<(), String> {
-        self.update(&day.quest_id, false, |doc| Self::write_day(doc, day))
+    fn write_occurrence(
+        &self,
+        day: &QuestOccurrence,
+        db: Option<&mut dyn DbSession>,
+    ) -> Result<(), String> {
+        self.update(&day.quest_id, false, db, |doc| Self::write_day(doc, day))
     }
-    fn delete_occurrence(&self, id: &str, day: &str) -> Result<(), String> {
-        self.update(id, false, |doc| {
+    fn delete_occurrence(
+        &self,
+        id: &str,
+        day: &str,
+        db: Option<&mut dyn DbSession>,
+    ) -> Result<(), String> {
+        self.update(id, false, db, |doc| {
             doc.get_map("occurrences")
                 .delete(&format!("{id}/{day}"))
                 .map_err(|e| e.to_string())
         })
     }
-    fn version_vector(&self, id: &str) -> Result<BTreeMap<u64, i32>, String> {
+    fn version_vector(
+        &self,
+        id: &str,
+        db: Option<&mut dyn DbSession>,
+    ) -> Result<BTreeMap<u64, i32>, String> {
         let _lock = self.lock.lock().map_err(|e| e.to_string())?;
         Ok(self
-            .read(id, false)?
+            .read(id, db)?
             .oplog_vv()
             .iter()
             .map(|(&id, &count)| (id, count))
             .collect())
     }
-    fn export_snapshot(&self, id: &str) -> Result<Vec<u8>, String> {
+    fn export_snapshot(&self, id: &str, db: Option<&mut dyn DbSession>) -> Result<Vec<u8>, String> {
         let _lock = self.lock.lock().map_err(|e| e.to_string())?;
-        let doc = self.read(id, false)?;
+        let doc = self.read(id, db)?;
         if doc
             .export_pending_updates()
             .map_err(|e| e.to_string())?
@@ -256,13 +312,23 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
         }
         doc.export(ExportMode::Snapshot).map_err(|e| e.to_string())
     }
-    fn import_updates(&self, id: &str, bytes: &[u8]) -> Result<(), String> {
+    fn import_updates(
+        &self,
+        id: &str,
+        bytes: &[u8],
+        read_current: bool,
+        mut db: Option<&mut dyn DbSession>,
+    ) -> Result<(), String> {
         let _lock = self.lock.lock().map_err(|e| e.to_string())?;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err("quest source is closed".into());
         }
-        let doc = if self.path(id)?.exists() {
-            self.read(id, false)?
+        let doc = if read_current {
+            match &mut db {
+                Some(db) => self.open(id, Some(&mut **db))?,
+                None => self.open(id, None)?,
+            }
+            .unwrap_or_default()
         } else {
             LoroDoc::new()
         };
@@ -277,21 +343,26 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
         {
             return Err("quest document contents are incomplete".into());
         }
-        if doc.oplog_vv() != before {
-            let bytes = doc
-                .export(ExportMode::updates(&before))
-                .map_err(|e| e.to_string())?;
-            self.publish(id, &bytes)?;
-        }
-        Ok(())
+        self.save(id, &doc, &before, db)
     }
-    fn sync_updates(&self, id: &str) -> Result<(), String> {
+    fn sync_updates(&self, id: &str, db: Option<&mut dyn DbSession>) -> Result<(), String> {
         let _lock = self.lock.lock().map_err(|error| error.to_string())?;
+        if let Some(db) = db {
+            if db.quest_snapshot(id)?.is_some() {
+                return Ok(());
+            }
+        }
         LoroSpaceDocDataSource::sync_directory(&self.path(id)?.join("updates"))
     }
-    fn list_history(&self, id: &str, space: &str, field: &str) -> Result<Vec<Quest>, String> {
+    fn list_history(
+        &self,
+        id: &str,
+        space: &str,
+        field: &str,
+        db: Option<&mut dyn DbSession>,
+    ) -> Result<Vec<Quest>, String> {
         let _lock = self.lock.lock().map_err(|e| e.to_string())?;
-        let doc = self.read(id, false)?;
+        let doc = self.read(id, db)?;
         let current = LoroSpaceDocDataSource::read_quest(&doc.get_map("quest"), space, id)?;
         let mut seen = std::collections::BTreeSet::from([LoroSpaceDocDataSource::field_value(
             &current, field,

@@ -1,6 +1,7 @@
-use super::{DbDataSource, LocalWrite, SpaceDocDataSource};
-use crate::models::{CreateReminderInput, Reminder, UpdateReminderInput, REMINDER_RELATIVE};
+use super::{DbDataSource, DbSession, LocalWrite, SpaceDocDataSource};
+use crate::models::{CreateReminderInput, Quest, Reminder, UpdateReminderInput, REMINDER_RELATIVE};
 use crate::services::db::utc_now;
+use chrono::{DateTime, Utc};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -42,25 +43,39 @@ impl ReminderRepository {
             return Err(format!("quest {quest_id} not found"));
         }
         self.db.write_transaction(|db| {
-            if let Some(row) = db
-                .quest_reminders(quest_id)?
-                .into_iter()
-                .find(|row| row.quest_id == quest_id)
-            {
-                return Ok(row);
-            }
-            let row = Reminder {
-                id: uuid::Uuid::new_v4().to_string(),
-                quest_id: quest_id.to_string(),
-                kind: REMINDER_RELATIVE.to_string(),
-                mm_offset: Some(0),
-                due_at_utc: None,
-                created_at: utc_now(),
-                scheduled_notification_id: None,
-            };
-            db.write(LocalWrite::Reminder(row.clone()))?;
-            Ok(row)
+            let rows = db.quest_reminders(quest_id)?;
+            Self::write_due_reminder(db, quest_id, rows)
         })
+    }
+
+    pub(super) fn write_due_reminder(
+        db: &mut dyn DbSession,
+        quest_id: &str,
+        rows: Vec<Reminder>,
+    ) -> Result<Reminder, String> {
+        if let Some(row) = rows.into_iter().find(|row| row.quest_id == quest_id) {
+            return Ok(row);
+        }
+        let row = Reminder {
+            id: uuid::Uuid::new_v4().to_string(),
+            quest_id: quest_id.to_string(),
+            kind: REMINDER_RELATIVE.to_string(),
+            mm_offset: Some(0),
+            due_at_utc: None,
+            created_at: utc_now(),
+            scheduled_notification_id: None,
+        };
+        db.write(LocalWrite::Reminder(row.clone()))?;
+        Ok(row)
+    }
+
+    pub(crate) fn fires_later(day: &Quest, reminders: &[Reminder], now: DateTime<Utc>) -> bool {
+        if reminders.is_empty() {
+            return day.due_at().is_some_and(|at| at > now);
+        }
+        reminders
+            .iter()
+            .any(|reminder| reminder.moment(day).is_some_and(|at| at > now))
     }
 
     pub fn set_scheduled_notification_id(

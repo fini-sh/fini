@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::models::{Event, Identity, Space};
-use crate::repositories::db_data_source::QuestMove;
 use crate::repositories::space_doc_data_source::{QuestDevice, SpacePeer};
 use crate::repositories::{
     ChannelRepository, DeviceRepository, QuestRepository, ReminderRepository, SpaceDocDataSource,
@@ -21,7 +20,7 @@ use crate::repositories::{
 use crate::services::bluetooth_channel_service::BluetoothChannelService;
 use crate::services::channel_service::{
     recv_frame, ChannelKind, ChannelService, CustomSpaceDescriptor, DataLink, DataLinkSender,
-    PeerFrame, QuestMoveCheck, SessionHandler,
+    PeerFrame, SessionHandler,
 };
 use crate::services::db::utc_now;
 use crate::services::event_bus_service::EventBus;
@@ -72,7 +71,6 @@ const KEEPER_SETTLE: Duration = Duration::from_millis(150);
 pub const EDIT_SETTLE: Duration = Duration::from_secs(2);
 pub const COMPARE_INTERVAL: Duration = Duration::from_secs(30);
 pub const UPDATES_COMPARE_INTERVAL: Duration = Duration::from_secs(1);
-const QUEST_MOVE_CHECK_TIME: Duration = Duration::from_secs(15);
 const SESSION_FRAME_COUNT: usize = 64;
 
 /// How soon to try again with frames that a full session mailbox did not
@@ -109,13 +107,6 @@ impl SessionCommand {
 struct SessionSender {
     frames: mpsc::Sender<SessionCommand>,
     close: Arc<tokio::sync::Notify>,
-}
-
-struct MoveCheck {
-    check: QuestMoveCheck,
-    row: QuestMove,
-    mapping_number: String,
-    sent_at: Instant,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,7 +166,7 @@ struct Sessions {
     /// Frames that wait for the next session with each peer.
     pending_frames: HashMap<String, Vec<SessionCommand>>,
     peer_version_vectors: HashMap<(String, String), Vec<u8>>,
-    incoming_updates: Vec<(String, String, Vec<u8>)>,
+    incoming_updates: Vec<PeerSpaceUpdates>,
     pending_updates: HashMap<String, (state::SpaceState, bool)>,
     incoming_vectors: Vec<(String, String, Vec<u8>)>,
     incoming_space_mapping_updates: HashMap<String, IncomingSpaceMappingUpdate>,
@@ -920,7 +911,6 @@ impl SpaceSyncService {
             kind,
         };
         let mut partial_updates = HashMap::new();
-        let move_checks = Mutex::new(HashMap::new());
         let session = self.sessions.lock().ok().and_then(|sessions| {
             sessions
                 .running
@@ -942,7 +932,6 @@ impl SpaceSyncService {
                     peer_device_id,
                     kind,
                     key.as_deref(),
-                    &move_checks,
                 );
                 tokio::pin!(outbound);
                 let mut comparison = tokio::time::interval(COMPARE_INTERVAL);
@@ -981,18 +970,24 @@ impl SpaceSyncService {
                                 break;
                             }
                             match frame {
-                                PeerFrame::QuestDevice { .. } | PeerFrame::SpaceApproval { .. }
-                                | PeerFrame::QuestMoveCheck(_) | PeerFrame::QuestMoveDecision { .. } => {
+                                PeerFrame::QuestDevice { device, accepted } => {
                                     if let (Some(key), Some(session)) = (key.as_deref(), session.as_ref()) {
                                         let peer = SpacePeer {
                                             device_id: peer_device_id, key, kind, local_key: &self.identity.endpoint_id,
                                         };
-                                        if let Err(error) = self.receive_pinned_frame(frame, &peer, &session.frames, &move_checks) {
+                                        if let Err(error) = self.receive_quest_device(device, accepted, &peer, &session.frames) {
                                             log::warn!("Cannot read the peer frame: {error}");
                                         }
                                     }
                                 }
-                                _ => self.receive_frame(frame, peer_device_id, &mut partial_updates).await,
+                                _ => {
+                                    if let Some(key) = key.as_deref() {
+                                        let peer = SpacePeer {
+                                            device_id: peer_device_id, key, kind, local_key: &self.identity.endpoint_id,
+                                        };
+                                        self.receive_frame(frame, &peer, &mut partial_updates).await;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1014,7 +1009,6 @@ impl SpaceSyncService {
         peer_device_id: &str,
         kind: ChannelKind,
         key: Option<&str>,
-        move_checks: &Mutex<HashMap<String, MoveCheck>>,
     ) -> Result<(), String> {
         // Keep the diagnostic address before queued session frames.
         if kind == ChannelKind::Network {
@@ -1042,16 +1036,21 @@ impl SpaceSyncService {
                     PeerFrame::SpaceVersionVector {
                         space_id,
                         version_vector,
-                    } => {
-                        self.devices.has_pinned_key(peer_device_id, key)
-                            && self
-                                .mappings
-                                .is_active(peer_device_id, space_id)
+                    } => key.zip(STANDARD.decode(version_vector).ok()).is_some_and(
+                        |(key, vector)| {
+                            // The vector also sends quest IDs and numbers.
+                            self.spaces
+                                .record_space_device(
+                                    space_id,
+                                    &vector,
+                                    peer_device_id,
+                                    key,
+                                    kind,
+                                    &self.identity.endpoint_id,
+                                )
                                 .unwrap_or(false)
-                            && self.docs.version_vector(space_id).is_ok_and(|vector| {
-                                STANDARD.encode(vector).as_str() == version_vector
-                            })
-                    }
+                        },
+                    ),
                     PeerFrame::SpaceUpdates { space_id, .. } => {
                         key.zip(vector).is_some_and(|(key, vector)| {
                             self.spaces
@@ -1080,17 +1079,6 @@ impl SpaceSyncService {
                                 .is_active(peer_device_id, &device.space_id)
                                 .unwrap_or(false)
                     }
-                    PeerFrame::QuestMoveCheck(check) => peer.as_ref().is_some_and(|peer| {
-                        self.has_move_check(check, peer, move_checks)
-                            .unwrap_or(false)
-                    }),
-                    PeerFrame::QuestMoveDecision { check, approved } => {
-                        *approved
-                            && peer.as_ref().is_some_and(|peer| {
-                                self.has_space_approval(check, peer).unwrap_or(false)
-                            })
-                    }
-                    PeerFrame::SpaceApproval { .. } => false,
                     _ => true,
                 };
             if allowed {
@@ -1099,21 +1087,6 @@ impl SpaceSyncService {
                     (&frame, &peer)
                 {
                     self.send_quest_devices(sender, space_id, peer).await?;
-                    if self.channels.is_enabled(peer.device_id, peer.kind)
-                        && self.devices.has_pinned_key(peer.device_id, Some(peer.key))
-                    {
-                        if let Ok(Some(approval_number)) =
-                            self.mappings
-                                .space_approval(peer.device_id, space_id, peer.key)
-                        {
-                            sender
-                                .send_frame(&PeerFrame::SpaceApproval {
-                                    space_id: space_id.clone(),
-                                    approval_number,
-                                })
-                                .await?;
-                        }
-                    }
                 }
             }
         }
@@ -1150,153 +1123,6 @@ impl SpaceSyncService {
         Ok(())
     }
 
-    fn receive_pinned_frame(
-        &self,
-        frame: PeerFrame,
-        peer: &SpacePeer<'_>,
-        frames: &mpsc::Sender<SessionCommand>,
-        checks: &Mutex<HashMap<String, MoveCheck>>,
-    ) -> Result<bool, String> {
-        if !self.channels.is_enabled(peer.device_id, peer.kind)
-            || !self.devices.has_pinned_key(peer.device_id, Some(peer.key))
-        {
-            return Ok(false);
-        }
-        match frame {
-            PeerFrame::QuestDevice { device, accepted } => {
-                self.receive_quest_device(device, accepted, peer, frames)?;
-            }
-            PeerFrame::SpaceApproval {
-                space_id,
-                approval_number,
-            } => {
-                self.send_move_checks(&space_id, &approval_number, peer, frames, checks)?;
-            }
-            PeerFrame::QuestMoveCheck(check) => {
-                if uuid::Uuid::try_parse(&check.check_number).is_ok()
-                    && self.has_space_approval(&check, peer)?
-                {
-                    let _ =
-                        frames.try_send(SessionCommand::Forward(PeerFrame::QuestMoveDecision {
-                            check,
-                            approved: true,
-                        }));
-                }
-            }
-            PeerFrame::QuestMoveDecision { check, approved } => {
-                let current = self.has_move_check(&check, peer, checks)?;
-                let mut checks = checks.lock().map_err(|error| error.to_string())?;
-                if checks
-                    .get(&check.check_number)
-                    .is_some_and(|value| value.check == check)
-                {
-                    checks.remove(&check.check_number);
-                }
-                if current && approved {
-                    // This decision does not change the quest or complete the move.
-                    log::debug!("The peer approves the space for the quest move.");
-                    return Ok(true);
-                }
-            }
-            _ => {}
-        }
-        Ok(false)
-    }
-
-    fn has_space_approval(
-        &self,
-        check: &QuestMoveCheck,
-        peer: &SpacePeer<'_>,
-    ) -> Result<bool, String> {
-        Ok(self.devices.has_pinned_key(peer.device_id, Some(peer.key))
-            && self
-                .mappings
-                .space_approval(peer.device_id, &check.space_id, peer.key)?
-                .as_ref()
-                == Some(&check.approval_number))
-    }
-
-    fn send_move_checks(
-        &self,
-        space: &str,
-        approval_number: &str,
-        peer: &SpacePeer<'_>,
-        frames: &mpsc::Sender<SessionCommand>,
-        checks: &Mutex<HashMap<String, MoveCheck>>,
-    ) -> Result<(), String> {
-        if uuid::Uuid::try_parse(approval_number).is_err() {
-            return Ok(());
-        }
-        let Some(mapping_number) = self.mappings.space_mapping_number(peer.device_id, space)?
-        else {
-            return Ok(());
-        };
-        let rows = self.docs.list_quest_moves(space, peer.local_key)?;
-        let mut checks = checks.lock().map_err(|error| error.to_string())?;
-        checks.retain(|_, value| {
-            value.sent_at.elapsed() < QUEST_MOVE_CHECK_TIME
-                && (value.check.space_id != space
-                    || (value.mapping_number == mapping_number
-                        && value.check.approval_number == approval_number
-                        && rows.contains(&value.row)))
-        });
-        for row in rows {
-            if checks.len() == SESSION_FRAME_COUNT {
-                break;
-            }
-            if checks.values().any(|value| value.row == row) {
-                continue;
-            }
-            let check = QuestMoveCheck {
-                space_id: space.into(),
-                approval_number: approval_number.into(),
-                check_number: uuid::Uuid::new_v4().to_string(),
-            };
-            if frames
-                .try_send(SessionCommand::Forward(PeerFrame::QuestMoveCheck(
-                    check.clone(),
-                )))
-                .is_err()
-            {
-                break;
-            }
-            checks.insert(
-                check.check_number.clone(),
-                MoveCheck {
-                    check,
-                    row,
-                    mapping_number: mapping_number.clone(),
-                    sent_at: Instant::now(),
-                },
-            );
-        }
-        Ok(())
-    }
-
-    fn has_move_check(
-        &self,
-        check: &QuestMoveCheck,
-        peer: &SpacePeer<'_>,
-        checks: &Mutex<HashMap<String, MoveCheck>>,
-    ) -> Result<bool, String> {
-        let checks = checks.lock().map_err(|error| error.to_string())?;
-        let Some(value) = checks.get(&check.check_number) else {
-            return Ok(false);
-        };
-        Ok(value.check == *check
-            && value.sent_at.elapsed() < QUEST_MOVE_CHECK_TIME
-            && self.devices.has_pinned_key(peer.device_id, Some(peer.key))
-            && self
-                .mappings
-                .space_mapping_number(peer.device_id, &check.space_id)?
-                .as_ref()
-                == Some(&value.mapping_number)
-            && self
-                .docs
-                .list_quest_moves(&check.space_id, peer.local_key)?
-                .contains(&value.row))
-    }
-
     fn receive_quest_device(
         &self,
         device: QuestDevice,
@@ -1304,7 +1130,8 @@ impl SpaceSyncService {
         peer: &SpacePeer<'_>,
         frames: &mpsc::Sender<SessionCommand>,
     ) -> Result<(), String> {
-        if !self.devices.has_pinned_key(peer.device_id, Some(peer.key))
+        if !self.channels.is_enabled(peer.device_id, peer.kind)
+            || !self.devices.has_pinned_key(peer.device_id, Some(peer.key))
             || !self.mappings.is_active(peer.device_id, &device.space_id)?
         {
             return Ok(());
@@ -1328,9 +1155,13 @@ impl SpaceSyncService {
     async fn receive_frame(
         &self,
         frame: PeerFrame,
-        peer_device_id: &str,
+        peer: &SpacePeer<'_>,
         partial_updates: &mut HashMap<String, IncomingSpaceUpdates>,
     ) {
+        let peer_device_id = peer.device_id;
+        if !self.devices.has_pinned_key(peer_device_id, Some(peer.key)) {
+            return;
+        }
         match frame {
             PeerFrame::SpaceVersionVector { space_id, version_vector } => {
                 if !self.mappings.is_active(peer_device_id, &space_id).unwrap_or(false) { return; }
@@ -1363,7 +1194,13 @@ impl SpaceSyncService {
                 if partial.bytes.len() != total_len { return; }
                 let bytes = partial_updates.remove(&space_id).unwrap().bytes;
                 if let Ok(mut sessions) = self.sessions.lock() {
-                    sessions.incoming_updates.push((peer_device_id.to_string(), space_id, bytes));
+                    sessions.incoming_updates.push(PeerSpaceUpdates {
+                        device_id: peer_device_id.into(),
+                        key: peer.key.into(),
+                        kind: peer.kind,
+                        space_id,
+                        bytes,
+                    });
                 }
                 self.wake.notify_one();
             }
@@ -1397,9 +1234,6 @@ impl SpaceSyncService {
             | PeerFrame::DeviceIdentified { .. }
             // This frame uses the pinned key of the link.
             | PeerFrame::QuestDevice { .. }
-            | PeerFrame::SpaceApproval { .. }
-            | PeerFrame::QuestMoveCheck(_)
-            | PeerFrame::QuestMoveDecision { .. }
             // A frame type this build does not know: skipped, so that the
             // session keeps running.
             | PeerFrame::Unknown => {}
@@ -1556,8 +1390,10 @@ impl SpaceSyncService {
                 std::mem::take(&mut sessions.pending_updates),
             )
         };
-        let pending_spaces: BTreeSet<_> =
-            updates.iter().map(|(_, space, _)| space.clone()).collect();
+        let pending_spaces: BTreeSet<_> = updates
+            .iter()
+            .map(|update| update.space_id.clone())
+            .collect();
         let mut blocked = BTreeSet::new();
         let mut failed_vectors = Vec::new();
         let mut failed_updates = Vec::new();
@@ -1575,24 +1411,23 @@ impl SpaceSyncService {
                 failed_vectors.push((peer, space, bytes));
             }
         }
-        for (peer, space, bytes) in updates {
-            if blocked.contains(&space) {
-                failed_updates.push((peer, space, bytes));
+        for update in updates {
+            let space = &update.space_id;
+            if blocked.contains(space) {
+                failed_updates.push(update);
                 continue;
             }
             let (mut before, mut published) = pending_updates
-                .remove(&space)
+                .remove(space)
                 .map(|(before, published)| (Some(before), published))
                 .unwrap_or((None, false));
-            if let Err(error) =
-                self.import_peer_updates(&peer, &space, &bytes, &mut before, &mut published)
-            {
+            if let Err(error) = self.import_peer_updates(&update, &mut before, &mut published) {
                 first_error.get_or_insert(error);
                 blocked.insert(space.clone());
                 if let Some(before) = before {
                     pending_updates.insert(space.clone(), (before, published));
                 }
-                failed_updates.push((peer, space, bytes));
+                failed_updates.push(update);
             }
         }
         if !failed_vectors.is_empty() || !failed_updates.is_empty() {
@@ -1678,19 +1513,16 @@ impl SpaceSyncService {
         if !self.mappings.is_active(peer, space)? {
             return Ok(());
         }
-        let equal = self.docs.compare_version_vector(space, bytes)?;
+        let Some(equal) = self.docs.compare_peer_vector(space, bytes)? else {
+            return Ok(());
+        };
         if equal {
             if record_synced {
                 self.mappings.record_synced(peer, space, &utc_now())?;
             }
         } else {
-            let vector = self.docs.version_vector(space)?;
-            let updates = self.docs.export_updates(space, bytes)?;
+            let (vector, updates) = self.docs.export_peer_updates(space, bytes)?;
             if !updates.is_empty() {
-                if self.docs.version_vector(space)? != vector {
-                    self.start_comparison();
-                    return Ok(());
-                }
                 let vector: Arc<[u8]> = vector.into();
                 let update_id = uuid::Uuid::new_v4().to_string();
                 let chunk_len = crate::services::channel_service::iroh_link::MAX_FRAME_LEN / 2;
@@ -1723,18 +1555,21 @@ impl SpaceSyncService {
 
     fn import_peer_updates(
         &self,
-        peer: &str,
-        space: &str,
-        bytes: &[u8],
+        update: &PeerSpaceUpdates,
         pending: &mut Option<state::SpaceState>,
         published: &mut bool,
     ) -> Result<(), String> {
+        let peer = update.device_id.as_str();
+        let space = update.space_id.as_str();
         let _admission = self.write_lock.read().map_err(|error| error.to_string())?;
         let ids = [space.to_string()];
         let owners = self.local_write_owners(&ids)?;
         let _write = owners[0].lock().map_err(|error| error.to_string())?;
         self.check_running()?;
-        if !self.mappings.is_active(peer, space)? {
+        if !self.mappings.is_active(peer, space)?
+            || !self.channels.is_enabled(peer, update.kind)
+            || !self.devices.has_pinned_key(peer, Some(&update.key))
+        {
             return Ok(());
         }
         if pending.is_none() {
@@ -1751,7 +1586,19 @@ impl SpaceSyncService {
                 .rows(peer)?
                 .iter()
                 .any(|(id, synced, _, _)| id == space && synced.is_none());
-            self.docs.import_updates(space, bytes)?;
+            let source = SpacePeer {
+                device_id: peer,
+                key: &update.key,
+                kind: update.kind,
+                local_key: &self.identity.endpoint_id,
+            };
+            if let Err(error) = self
+                .docs
+                .import_peer_updates(space, &update.bytes, &source)?
+            {
+                log::warn!("Fini did not import peer updates: {error}");
+                return Ok(());
+            }
             let references_moved = self.quests.scoped(&ids)?.move_stored_quest_references()?;
             let after = state::SpaceState::get_selected(self.docs.as_ref(), &self.reminders, &ids)?;
             before.publish_selected(&after, &self.bus, &ids);
@@ -2162,7 +2009,7 @@ impl SpaceSyncService {
         desired.extend(resolved.iter().cloned());
         let mapped_space_ids =
             mapping::set_mappings(&self.devices, &self.spaces, &self.mappings, peer, desired)?;
-        self.mappings.record_space_approvals(peer, &resolved)?;
+
         self.bus.publish(Event::SpaceDataChanged);
         self.bus.publish(Event::SyncQueueChanged);
         self.wake();
@@ -2205,11 +2052,10 @@ impl SpaceSyncService {
             }
         }
         let mut desired = self.mappings.active(peer)?;
-        desired.push(remote_space_id.clone());
+        desired.push(remote_space_id);
         let mapped_space_ids =
             mapping::set_mappings(&self.devices, &self.spaces, &self.mappings, peer, desired)?;
-        self.mappings
-            .record_space_approvals(peer, &[remote_space_id])?;
+
         let after = state::SpaceState::get(self.docs.as_ref(), &self.reminders)?;
         self.publish_changes(&before, &after, true);
         for (id, value) in &after.spaces {
@@ -2416,8 +2262,16 @@ pub struct IncomingSpaceMappingUpdate {
     pub sent_at: String,
 }
 
+struct PeerSpaceUpdates {
+    device_id: String,
+    key: String,
+    kind: ChannelKind,
+    space_id: String,
+    bytes: Vec<u8>,
+}
+
 /// A session owns its partial transfers. Disconnecting discards them; the
-/// next version-vector comparison resends the still-missing durable updates.
+/// next version-vector comparison sends the updates again.
 struct IncomingSpaceUpdates {
     update_id: String,
     total_len: usize,

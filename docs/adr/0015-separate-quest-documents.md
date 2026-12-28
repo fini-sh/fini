@@ -2,10 +2,10 @@
 
 ## Status
 
-Accepted design for PR #213. Shared move confirmation is not complete.
+Accepted design for PR #213. Shared moves are not supported.
 This decision changes the move rule in
-[ADR-0014](0014-sync-by-state-reconciliation.md). It keeps Loro for shared
-data and SQLite for device data.
+[ADR-0014](0014-sync-by-state-reconciliation.md). It keeps Loro for document
+content and gives SQLite control of current quest placement.
 
 ## Context
 
@@ -18,30 +18,33 @@ It also tied a quest's edit history to the space's shared history.
 ### Quest data and space membership
 
 Give each quest its own Loro document. Keep its content, occurrence marks,
-and edit history in that document. Keep space metadata and quest membership
-in the space document. A move changes membership, not the quest ID or its
-history. A copy is a different quest.
+and edit history in that document. Keep space metadata in the space document.
+Use one `quest_spaces` row per stored quest ID in SQLite. The row gives the
+quest's current space. A list, sync message, or backup uses that row, not
+membership references in old space files.
 
-Read quest documents on demand. Separate documents let peers exchange quest
-content by membership, but add files and sync data. Keeping all quest
-documents open uses more memory. This decision does not select a packed file
-format or an index for list and search reads.
+Read quest documents on demand. Store current native snapshots in SQLite when
+a document write must commit with placement or other local rows. Use the
+existing files when the snapshot column is null. Full snapshots have a storage
+and write cost; this decision does not establish a cost limit.
 
 ### Moves and sync
 
-Keep pending moves in existing device settings, not in a new table. A move
-request does not change membership or give peers access to content. Record
-approval before changing the documents. After a restart, finish an approved
-local move and update the device references before removing its request.
+A move changes the placement and the space ID on the quest's Focus history
+entries in one SQLite write transaction. The move keeps those entries, the
+quest ID, quest document bytes, occurrence keys, and reminders. A failed move
+makes no change. A copy is a different quest. Do not store a move request or
+finish a new move at startup.
 
-The device that first shares a quest confirms its shared moves. If that device
-is unavailable, keep the move pending. A destination must grant access
-separately. Do not send future edits to peers with access only to the source.
-An approval to read a destination does not by itself move a quest.
+Only an eligible new local quest can move. A first send of quest identity ends
+that permission, even if delivery fails. A quest from migration or import does
+not get move permission. An active mapping on either space also prevents the
+move. Refuse shared moves until a device can confirm the move and destination
+access in the same operation. A move cannot recall data a peer already has.
 
-The implementation records the first device and checks destination access.
-It does not yet complete shared moves. The new sync format requires compatible
-app versions on both devices. It does not recall data already received.
+Peers use typed version 4 vectors and update payloads on `fini/sync/12`.
+See [Peer updates](../architecture/data.md#peer-updates) for the removal rule
+and the limit on what a device can know before it accepts a quest.
 
 ### Upgrade and backup
 
@@ -50,15 +53,14 @@ occurrence marks, and device references. The old native edit history does
 not have to transfer. Keep the old files. If the sources or recovery files
 do not agree, stop the conversion and keep them unchanged.
 
-Use the existing migration history to record the conversion. The SQL entry
-has no schema change: Rust writes and checks the document files before
-startup records the version. See
-[Changes to document files only](../db.md#changes-to-document-files-only).
+Use only migration 33 for the conversion and SQLite schema change. Refuse
+earlier migration 33 drafts without changing their data. See
+[Migration 33](../db.md#migration-33).
 
-Export native space and quest snapshots in the new backup format. Keep the
-readers for older supported archives. Restore writes selected values as new
-edits; it does not replace live documents with snapshots. Keep moved-away
-records without making their old quest IDs active again.
+Export current space metadata and native quest snapshots in backup format 6.
+Keep readers for formats 3–5. Restore writes selected values as new edits;
+it does not replace live documents with snapshots. Keep historical
+moved-away records without making their old quest IDs active again.
 
 ### Quest row controls
 

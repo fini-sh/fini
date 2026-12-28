@@ -3,7 +3,7 @@ use crate::models::{
     ChannelKind, CreateSpaceInput, Quest, QuestOccurrence, Reminder, Space, UpdateSpaceInput,
 };
 use crate::services::db::utc_now;
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct SpaceRepository {
@@ -79,78 +79,44 @@ impl SpaceRepository {
     /// A peer or backup can create a space with its existing identity.
     pub fn create_space(&self, space: &Space) -> Result<(), String> {
         self.docs.create_space(space)?;
-        self.db
-            .write_transaction(|db| db.write(LocalWrite::Space(space.clone())))
+        self.db.write_transaction(|db| {
+            db.write(LocalWrite::Space(space.clone()))?;
+            self.docs.space_in(&space.id, db).map(|_| ())
+        })
     }
     pub fn update(&self, id: &str, input: UpdateSpaceInput) -> Result<Space, String> {
-        let mut row = self.get(id)?;
-        if let Some(name) = input.name {
-            row.name = name;
+        if input.name.is_none() && input.item_order.is_none() {
+            return self.get(id);
         }
-        if let Some(order) = input.item_order {
-            row.item_order = order;
-        }
-        self.docs.update_space(&row)?;
         self.db.write_transaction(|db| {
-            let current = db
+            let row = db
                 .list_spaces()?
                 .into_iter()
                 .find(|space| space.id == id)
-                .ok_or("space not found")?;
-            // A name edit must not overwrite an order edit made by another caller.
-            if input.item_order.is_none() {
-                row.item_order = current.item_order;
+                .ok_or_else(|| format!("space {id} not found"))?;
+            let mut space = match input.name {
+                Some(name) => self.docs.update_space_in(id, &name, db)?,
+                None => self.docs.space_in(id, db)?,
+            };
+            if let Some(order) = input.item_order {
+                db.write(LocalWrite::SpaceOrder(id.into(), order))?;
             }
-            db.write(LocalWrite::Space(row.clone()))
-        })?;
-        Ok(row)
+            space.item_order = input.item_order.unwrap_or(row.item_order);
+            Ok(space)
+        })
     }
     pub fn delete(&self, id: &str) -> Result<Vec<(String, Vec<Reminder>)>, String> {
         if ["1", "2", "3"].contains(&id) {
             return Err("a built-in space cannot be deleted".to_string());
         }
-        // Cleanup must establish all duplicate copies before removing any bytes.
-        let spaces = self.docs.list_spaces()?;
-        let mut surviving = HashSet::new();
-        for space in spaces.iter().filter(|space| space.id != id) {
-            surviving.extend(
-                self.docs
-                    .list_quests(&space.id)?
-                    .into_iter()
-                    .map(|quest| quest.id),
-            );
-        }
-        let ids = self
-            .docs
-            .list_quests(id)?
-            .into_iter()
-            .map(|quest| quest.id)
-            .collect::<HashSet<_>>();
-        let reminders = self.db.read(|db| db.list_reminders())?;
-        let captured = ids
-            .iter()
-            .map(|id| {
-                (
-                    id.clone(),
-                    reminders
-                        .iter()
-                        .filter(|row| &row.quest_id == id)
-                        .cloned()
-                        .collect(),
-                )
-            })
-            .collect::<Vec<_>>();
-        self.docs.delete_space(id)?;
-        let mut absent = Vec::new();
-        for quest_id in ids {
-            if !surviving.contains(&quest_id) {
-                absent.push(quest_id);
-            }
-        }
-        self.db.write_transaction(|db| {
-            for quest_id in absent {
+        let captured = self.db.write_transaction(|db| {
+            let mut captured = Vec::new();
+            for quest in self.docs.list_quests_in(id, db)? {
+                let quest_id = quest.id;
+                captured.push((quest_id.clone(), db.quest_reminders(&quest_id)?));
                 db.write(LocalWrite::DeleteQuestReminders(quest_id.clone()))?;
-                db.write(LocalWrite::DeleteFocusHistory(quest_id))?;
+                db.write(LocalWrite::DeleteFocusHistory(quest_id.clone()))?;
+                db.write(LocalWrite::RemoveQuestSpace(quest_id, id.to_string()))?;
             }
             for mut mapping in db
                 .list_mappings()?
@@ -160,8 +126,12 @@ impl SpaceRepository {
                 mapping.end_of_sync_at = Some(utc_now());
                 db.write(LocalWrite::Mapping(mapping))?;
             }
-            db.write(LocalWrite::DeleteSpace(id.to_string()))
+            db.write(LocalWrite::DeleteSpace(id.to_string()))?;
+            Ok(captured)
         })?;
+        if let Err(error) = self.docs.delete_space_files(id) {
+            log::warn!("Could not delete files for space {id}: {error}");
+        }
         Ok(captured)
     }
     pub fn list_quests(&self, id: &str) -> Result<Vec<Quest>, String> {
@@ -196,6 +166,13 @@ impl SpaceRepository {
     }
     pub fn export_snapshot(&self, id: &str) -> Result<Vec<u8>, String> {
         self.docs.export_snapshot(id)
+    }
+    pub fn export_backup_snapshot(
+        &self,
+        id: &str,
+        db: &mut dyn super::DbSession,
+    ) -> Result<Vec<u8>, String> {
+        self.docs.export_backup_snapshot(id, db)
     }
     /// Decode an archive without changing loaded docs or device rows.
     pub fn import_snapshot(

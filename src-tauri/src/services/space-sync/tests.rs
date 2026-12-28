@@ -28,6 +28,8 @@ fn foreground_service_start_runs_again_only_after_a_failure() {
     assert_eq!(calls, 2);
 }
 
+type FirstUpdate<'a> = (&'a [u8], &'a [u8], &'a dyn Fn());
+
 struct Fixture {
     service: Arc<SpaceSyncService>,
     app_dir: PathBuf,
@@ -116,6 +118,190 @@ impl Fixture {
             .update("peer-a", "Peer A", Some(&key))
             .unwrap();
         PipeLink::new(pipe, key)
+    }
+
+    fn peer<'a>(&'a self, device_id: &'a str, key: &'a str) -> SpacePeer<'a> {
+        SpacePeer {
+            device_id,
+            key,
+            kind: ChannelKind::Bluetooth,
+            local_key: &self.service.identity.endpoint_id,
+        }
+    }
+
+    fn pin(&self, peer: &SpacePeer<'_>) {
+        self.service
+            .devices
+            .update(peer.device_id, "Peer", Some(peer.key))
+            .unwrap();
+        self.service
+            .channels
+            .update(peer.device_id, peer.kind, true, None)
+            .unwrap();
+    }
+
+    async fn send(
+        &self,
+        peer: &SpacePeer<'_>,
+        rx: mpsc::Receiver<SessionCommand>,
+    ) -> Vec<PeerFrame> {
+        let mut link = Link::default();
+        self.service
+            .send_session_frames(&mut link, rx, peer.device_id, peer.kind, Some(peer.key))
+            .await
+            .unwrap();
+        let frames = std::mem::take(&mut *link.frames.lock().unwrap());
+        frames
+    }
+
+    async fn receive(&self, peer: &SpacePeer<'_>, frames: impl IntoIterator<Item = PeerFrame>) {
+        let mut partial = HashMap::new();
+        for frame in frames {
+            self.service.receive_frame(frame, peer, &mut partial).await;
+        }
+        self.service.compare().unwrap();
+    }
+
+    async fn exchange(
+        &self,
+        other: &Self,
+        first: Option<FirstUpdate<'_>>,
+        done: impl Fn() -> bool,
+    ) {
+        let settled = self
+            .in_session(other, first, async {
+                if let Some((_, updates, received)) = first {
+                    loop {
+                        let wake = self.service.wake.notified();
+                        if self
+                            .service
+                            .sessions
+                            .lock()
+                            .unwrap()
+                            .incoming_updates
+                            .iter()
+                            .any(|update| update.bytes == updates)
+                        {
+                            break;
+                        }
+                        wake.await;
+                    }
+                    self.service.compare().unwrap();
+                    received();
+                }
+                self.compare_until(other, || {
+                    done()
+                        && self.service.docs.version_vector("1").unwrap()
+                            == other.service.docs.version_vector("1").unwrap()
+                })
+                .await;
+            })
+            .await;
+        assert!(settled, "The peers did not agree.");
+    }
+
+    async fn compare_until(&self, other: &Self, done: impl Fn() -> bool) {
+        self.service.start_comparison();
+        other.service.start_comparison();
+        loop {
+            self.service.compare().unwrap();
+            other.service.compare().unwrap();
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn in_session(
+        &self,
+        other: &Self,
+        first: Option<FirstUpdate<'_>>,
+        operation: impl std::future::Future<Output = ()>,
+    ) -> bool {
+        let (a_pipe, b_pipe) = tokio::io::duplex(4096);
+        let a_peer = &other.service.identity;
+        let b_peer = &self.service.identity;
+        let (a_tx, a_rx) = mpsc::channel(16);
+        let (b_tx, b_rx) = mpsc::channel(16);
+        if let Some((vector, updates, _)) = first {
+            b_tx.try_send(SessionCommand::SendUpdates(
+                update_frame(updates),
+                vector.into(),
+            ))
+            .unwrap();
+        }
+        let kind = ChannelKind::Bluetooth;
+        assert!(self
+            .service
+            .try_claim_session(&a_peer.device_id, kind, a_tx));
+        assert!(other
+            .service
+            .try_claim_session(&b_peer.device_id, kind, b_tx));
+        let drive = async {
+            let settled = tokio::time::timeout(Duration::from_secs(3), operation)
+                .await
+                .is_ok();
+            assert!(self.service.close_session_on(&a_peer.device_id, kind));
+            assert!(other.service.close_session_on(&b_peer.device_id, kind));
+            settled
+        };
+        let (_, _, settled) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                self.service.start_session(
+                    Box::new(PipeLink::new(a_pipe, a_peer.endpoint_id.clone())),
+                    a_rx,
+                    &a_peer.device_id
+                ),
+                other.service.start_session(
+                    Box::new(PipeLink::new(b_pipe, b_peer.endpoint_id.clone())),
+                    b_rx,
+                    &b_peer.device_id
+                ),
+                drive,
+            )
+        })
+        .await
+        .unwrap();
+        settled
+    }
+
+    async fn accept_space(&self, peer: &SpacePeer<'_>, space: &str) {
+        loop {
+            if let Some(request) =
+                self.service
+                    .take_space_mapping_updates()
+                    .into_iter()
+                    .find(|request| {
+                        request.from_device_id == peer.device_id
+                            && request.mapped_space_ids.iter().any(|id| id == space)
+                    })
+            {
+                let result = self
+                    .service
+                    .accept_remote_mappings(
+                        peer.device_id,
+                        request.mapped_space_ids,
+                        request.custom_spaces,
+                    )
+                    .unwrap();
+                let [custom] = result.unresolved_custom_spaces.as_slice() else {
+                    panic!("The peer must request one custom space.");
+                };
+                assert_eq!(custom.space_id, space);
+                self.service
+                    .set_custom_space_mapping(
+                        peer.device_id,
+                        custom.space_id.clone(),
+                        Some(custom.name.clone()),
+                        SpaceResolutionMode::CreateNew,
+                        None,
+                    )
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -348,7 +534,7 @@ async fn sessions_receive_ordered_chunks_while_both_writes_exceed_pipe_capacity(
         let expected: Vec<u8> = (first..first + 3)
             .flat_map(|value| vec![value; 128 * 1024])
             .collect();
-        assert_eq!(sessions.incoming_updates[0].2, expected);
+        assert_eq!(sessions.incoming_updates[0].bytes, expected);
     }
 }
 
@@ -510,14 +696,10 @@ fn the_status_gives_the_last_sync_of_each_space() {
     );
 }
 
-/// D3 and step 6 discard an inactive-space frame; approval needs a new exchange.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_incoming_update_is_discarded_until_its_peer_and_space_are_mapped() {
-    let f = Fixture::new();
-    let remote = Fixture::new();
-    let quest = crate::models::Quest {
-        id: "q-gated".to_string(),
-        space_id: "1".to_string(),
+fn new_quest(id: &str) -> crate::models::Quest {
+    crate::models::Quest {
+        id: id.into(),
+        space_id: "1".into(),
         title: "Blocked until approval".to_string(),
         description: None,
         status: "active".to_string(),
@@ -534,7 +716,17 @@ async fn an_incoming_update_is_discarded_until_its_peer_and_space_are_mapped() {
         is_checklist: false,
         deleted_at: None,
         moved_to: None,
-    };
+    }
+}
+
+/// D3 and step 6 discard an inactive-space frame; approval needs a new exchange.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incoming_update_is_discarded_until_its_peer_and_space_are_mapped() {
+    let f = Fixture::new();
+    let remote = Fixture::new();
+    let peer = f.peer("peer-a", &remote.service.identity.endpoint_id);
+    f.pin(&peer);
+    let quest = new_quest("q-gated");
     remote.service.docs.write_quest("1", &quest).unwrap();
     let initial = f.service.docs.version_vector("1").unwrap();
     let updates = remote.service.docs.export_updates("1", &initial).unwrap();
@@ -546,7 +738,7 @@ async fn an_incoming_update_is_discarded_until_its_peer_and_space_are_mapped() {
         total_len: updates.len(),
     };
     f.service
-        .receive_frame(frame(), "peer-a", &mut HashMap::new())
+        .receive_frame(frame(), &peer, &mut HashMap::new())
         .await;
     f.service.compare().unwrap();
     assert_eq!(f.service.docs.version_vector("1").unwrap(), initial);
@@ -563,14 +755,14 @@ async fn an_incoming_update_is_discarded_until_its_peer_and_space_are_mapped() {
     assert!(f.service.quests.find_stored(&quest.id).unwrap().is_none());
     f.service.devices.update("peer-b", "Peer B", None).unwrap();
     f.service
-        .receive_frame(frame(), "peer-b", &mut HashMap::new())
+        .receive_frame(frame(), &f.peer("peer-b", peer.key), &mut HashMap::new())
         .await;
     f.service.compare().unwrap();
     assert_eq!(f.service.docs.version_vector("1").unwrap(), initial);
     assert!(f.service.quests.find_stored(&quest.id).unwrap().is_none());
     let other_space = f.service.docs.version_vector("2").unwrap();
     f.service
-        .receive_frame(frame(), "peer-a", &mut HashMap::new())
+        .receive_frame(frame(), &peer, &mut HashMap::new())
         .await;
     assert_eq!(f.service.sessions.lock().unwrap().incoming_updates.len(), 1);
     f.service.compare().unwrap();
@@ -584,6 +776,729 @@ async fn an_incoming_update_is_discarded_until_its_peer_and_space_are_mapped() {
         .unwrap()
         .last_synced_at
         .is_some());
+}
+
+async fn peer_frames(source: &Fixture, target: &Fixture, peer: &SpacePeer<'_>) -> Vec<PeerFrame> {
+    let (tx, rx) = mpsc::channel(16);
+    assert!(source
+        .service
+        .try_claim_session(peer.device_id, peer.kind, tx));
+    let vector = target.service.docs.version_vector("1").unwrap();
+    source
+        .service
+        .compare_peer_vector(peer.device_id, "1", &vector, false)
+        .unwrap();
+    source.service.release_session(peer.device_id, peer.kind);
+    source.send(peer, rx).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_quests_keep_their_number_on_create_edit_and_repeat() {
+    use crate::models::quest::{EditScope, QuestUpdatePatch};
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let a_peer = a.peer(
+        &b.service.identity.device_id,
+        &b.service.identity.endpoint_id,
+    );
+    let b_peer = b.peer(
+        &a.service.identity.device_id,
+        &a.service.identity.endpoint_id,
+    );
+    for (f, peer) in [(&a, &a_peer), (&b, &b_peer)] {
+        f.pin(peer);
+        f.service
+            .mappings
+            .start(peer.device_id, &["1".into()])
+            .unwrap();
+    }
+    let quest = new_quest("q-peer");
+    a.service.docs.create_quest("1", &quest).unwrap();
+    let mut space = a.service.docs.space("1").unwrap();
+    space.name = "Peer space".into();
+    a.service.docs.update_space(&space).unwrap();
+    let frames = peer_frames(&a, &b, &a_peer).await;
+    assert!(frames
+        .iter()
+        .any(|frame| matches!(frame, PeerFrame::SpaceUpdates { .. })));
+    b.receive(&b_peer, frames.clone()).await;
+    assert_eq!(b.service.quests.get(&quest.id).unwrap(), quest);
+    assert_eq!(b.service.docs.space("1").unwrap().name, space.name);
+    let device = frames
+        .iter()
+        .find_map(|frame| match frame {
+            PeerFrame::QuestDevice {
+                device,
+                accepted: false,
+            } => Some(device.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let (tx, rx) = mpsc::channel(1);
+    b.service
+        .receive_quest_device(device, false, &b_peer, &tx)
+        .unwrap();
+    drop(tx);
+    let ack = b.send(&b_peer, rx).await;
+    let [PeerFrame::QuestDevice {
+        device,
+        accepted: true,
+    }] = ack.as_slice()
+    else {
+        panic!("The peer must accept the quest device.");
+    };
+    let (tx, _rx) = mpsc::channel(1);
+    a.service
+        .receive_quest_device(device.clone(), true, &a_peer, &tx)
+        .unwrap();
+    assert!(a
+        .service
+        .docs
+        .list_quest_devices("1", &a_peer)
+        .unwrap()
+        .is_empty());
+    let before = b.service.docs.version_vector("1").unwrap();
+    let files = b.app_dir.join("quests/q-peer/updates");
+    let db = b.service.spaces.local_data();
+    let stored = db.read(|db| db.quest_snapshot(&quest.id)).unwrap().unwrap();
+    assert!(!files.exists());
+    b.receive(&b_peer, frames).await;
+    assert!(!files.exists());
+    assert_eq!(
+        db.read(|db| db.quest_snapshot(&quest.id)).unwrap(),
+        Some(stored)
+    );
+    assert_eq!(b.service.docs.version_vector("1").unwrap(), before);
+    assert_eq!(a.service.docs.version_vector("1").unwrap(), before);
+
+    let patch = serde_json::from_value(serde_json::json!({"title": "Peer edit"})).unwrap();
+    let change = b
+        .service
+        .quests
+        .update(
+            &quest.id,
+            QuestUpdatePatch::unchanged(patch),
+            EditScope::All,
+            None,
+            None,
+        )
+        .unwrap();
+    let updates = peer_frames(&b, &a, &b_peer).await;
+    a.receive(&a_peer, updates).await;
+    assert_eq!(a.service.quests.get(&quest.id).unwrap(), change.quest);
+    assert_eq!(
+        a.service.docs.version_vector("1").unwrap(),
+        b.service.docs.version_vector("1").unwrap()
+    );
+    for (f, peer) in [(&a, &a_peer), (&b, &b_peer)] {
+        f.service
+            .mappings
+            .stop(peer.device_id, &["1".into()], &utc_now())
+            .unwrap();
+        let patch = serde_json::from_value(serde_json::json!({"space_id": "2"})).unwrap();
+        assert!(f
+            .service
+            .quests
+            .update(
+                &quest.id,
+                QuestUpdatePatch::unchanged(patch),
+                EditScope::All,
+                None,
+                None
+            )
+            .is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_reads_its_quest_after_accepting_the_space_again() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let a_peer = a.peer(
+        &b.service.identity.device_id,
+        &b.service.identity.endpoint_id,
+    );
+    let b_peer = b.peer(
+        &a.service.identity.device_id,
+        &a.service.identity.endpoint_id,
+    );
+    a.pin(&a_peer);
+    b.pin(&b_peer);
+    let space = a
+        .service
+        .create_local_space(
+            &a.service.spaces,
+            crate::models::CreateSpaceInput {
+                name: "Peer space".into(),
+                item_order: 4,
+            },
+        )
+        .unwrap();
+    let mut quest = new_quest("q-peer-again");
+    quest.space_id.clone_from(&space.id);
+    a.service.docs.create_quest(&space.id, &quest).unwrap();
+    let mapped = || vec![space.id.clone()];
+    let ids = serde_json::to_string(&(&quest.id, a_peer.device_id)).unwrap();
+    let accepted = || {
+        a.service
+            .spaces
+            .local_data()
+            .read(|db| db.find_setting(&format!("quest.device-accepted.{ids}")))
+            .unwrap()
+    };
+    assert!(accepted().is_none());
+    assert!(
+        a.in_session(&b, None, async {
+            a.service
+                .update_mappings(a_peer.device_id, mapped())
+                .unwrap();
+            b.accept_space(&b_peer, &space.id).await;
+            b.compare_until(&a, || {
+                b.service.quests.find_stored(&quest.id).unwrap().is_some()
+            })
+            .await;
+            a.compare_until(&b, || accepted().is_some()).await;
+        })
+        .await,
+        "The first share did not complete: quest={}, accepted={}",
+        b.service.quests.find_stored(&quest.id).unwrap().is_some(),
+        accepted().is_some()
+    );
+    assert_eq!(b.service.quests.get(&quest.id).unwrap(), quest);
+
+    b.service
+        .update_local(true, || b.service.spaces.delete(&space.id))
+        .unwrap();
+    assert!(b
+        .service
+        .list_mappings(b_peer.device_id)
+        .unwrap()
+        .is_empty());
+    assert!(b.service.quests.find_stored(&quest.id).unwrap().is_none());
+    assert!(accepted().is_some());
+
+    assert!(
+        a.in_session(&b, None, async {
+            a.service
+                .update_mappings(a_peer.device_id, Vec::new())
+                .unwrap();
+            a.service
+                .update_mappings(a_peer.device_id, mapped())
+                .unwrap();
+            b.accept_space(&b_peer, &space.id).await;
+            assert_eq!(b.service.list_mappings(b_peer.device_id).unwrap(), mapped());
+        })
+        .await,
+        "The peer did not accept the space again."
+    );
+    assert!(
+        a.in_session(&b, None, async {
+            b.compare_until(&a, || {
+                b.service.quests.find_stored(&quest.id).unwrap().is_some()
+            })
+            .await;
+        })
+        .await,
+        "The accepted space did not get its quest again."
+    );
+    assert_eq!(b.service.quests.get(&quest.id).unwrap(), quest);
+}
+
+fn update_frame(bytes: &[u8]) -> PeerFrame {
+    PeerFrame::SpaceUpdates {
+        space_id: "1".into(),
+        updates: STANDARD.encode(bytes),
+        update_id: Uuid::new_v4().to_string(),
+        offset: 0,
+        total_len: bytes.len(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_keep_a_purge_and_receive_a_separate_edit() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let a_peer = a.peer(
+        &b.service.identity.device_id,
+        &b.service.identity.endpoint_id,
+    );
+    let b_peer = b.peer(
+        &a.service.identity.device_id,
+        &a.service.identity.endpoint_id,
+    );
+    for (fixture, peer) in [(&a, &a_peer), (&b, &b_peer)] {
+        fixture.pin(peer);
+        fixture
+            .service
+            .mappings
+            .start(peer.device_id, &["1".into()])
+            .unwrap();
+    }
+    let mut quest = new_quest("q-purge");
+    let mut kept = new_quest("q-keep");
+    a.service.docs.create_quest("1", &quest).unwrap();
+    a.service.docs.create_quest("1", &kept).unwrap();
+
+    let visible = |fixture: &Fixture| {
+        let rows = fixture.service.docs.list_quests("1").unwrap();
+        (
+            rows.iter().any(|item| item.id == "q-purge"),
+            rows.iter()
+                .find(|item| item.id == "q-keep")
+                .map(|item| item.title.clone()),
+        )
+    };
+    let exchange = |a: &Fixture, b: &Fixture| [visible(a), visible(b)];
+    a.exchange(&b, None, || {
+        exchange(&a, &b)
+            == [
+                (true, Some(kept.title.clone())),
+                (true, Some(kept.title.clone())),
+            ]
+    })
+    .await;
+    assert_eq!(b.service.quests.get(&quest.id).unwrap(), quest);
+    assert_eq!(b.service.quests.get(&kept.id).unwrap(), kept);
+
+    quest.deleted_at = Some("2000-01-01T00:00:00Z".into());
+    a.service.docs.update_quest("1", &quest).unwrap();
+    assert_eq!(a.service.quests.purge().unwrap(), [quest.id.clone()]);
+    assert_eq!(b.service.quests.get(&quest.id).unwrap().deleted_at, None);
+    kept.title = "Peer edit after purge".into();
+    b.service.docs.update_quest("1", &kept).unwrap();
+    let (stale_vector, stale) = b.service.docs.export_peer_updates("1", &[]).unwrap();
+    let mut events = b.service.bus.subscribe();
+
+    let expected = [
+        (false, Some(kept.title.clone())),
+        (false, Some(kept.title.clone())),
+    ];
+    let received = || {
+        assert_eq!(visible(&a), expected[0]);
+        assert!(visible(&b).0);
+    };
+    a.exchange(&b, Some((&stale_vector, &stale, &received)), || {
+        assert!(!visible(&a).0, "The purged quest was present again.");
+        exchange(&a, &b) == expected
+    })
+    .await;
+    assert_eq!(exchange(&a, &b), expected);
+    let mut changes = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Event::QuestSourceUpdated {
+            quest_id,
+            space_ids,
+            ..
+        } = event
+        {
+            if quest_id == quest.id {
+                changes.push(space_ids);
+            }
+        }
+    }
+    assert_eq!(changes, [vec!["1"]]);
+    let before = a.service.docs.version_vector("1").unwrap();
+    assert_eq!(b.service.docs.version_vector("1").unwrap(), before);
+
+    let (a_dir, b_dir) = (a.app_dir.clone(), b.app_dir.clone());
+    drop((a, b));
+    let a = Fixture::open(&a_dir);
+    let b = Fixture::open(&b_dir);
+    let a_peer = a.peer(
+        &b.service.identity.device_id,
+        &b.service.identity.endpoint_id,
+    );
+    let b_peer = b.peer(
+        &a.service.identity.device_id,
+        &a.service.identity.endpoint_id,
+    );
+    for (fixture, peer) in [(&a, &a_peer), (&b, &b_peer)] {
+        let db = fixture.service.spaces.local_data();
+        let rows = db.read(|db| db.list_quest_removals("1")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, quest.id);
+        let snapshot = db.read(|db| db.quest_snapshot(&kept.id)).unwrap().unwrap();
+        fixture.receive(peer, [update_frame(&stale)]).await;
+        assert_eq!(fixture.service.docs.version_vector("1").unwrap(), before);
+        assert!(fixture
+            .service
+            .quests
+            .find_stored(&quest.id)
+            .unwrap()
+            .is_none());
+        assert_eq!(db.read(|db| db.list_quest_removals("1")).unwrap(), rows);
+        assert_eq!(
+            db.read(|db| db.quest_snapshot(&kept.id)).unwrap(),
+            Some(snapshot)
+        );
+    }
+    a.exchange(&b, None, || exchange(&a, &b) == expected).await;
+    assert_eq!(exchange(&a, &b), expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_removal_converges_after_content_in_both_delivery_orders() {
+    for removal_first in [false, true] {
+        let a = Fixture::new();
+        let b = Fixture::new();
+        let a_peer = a.peer(
+            &b.service.identity.device_id,
+            &b.service.identity.endpoint_id,
+        );
+        let b_peer = b.peer(
+            &a.service.identity.device_id,
+            &a.service.identity.endpoint_id,
+        );
+        for (fixture, peer) in [(&a, &a_peer), (&b, &b_peer)] {
+            fixture.pin(peer);
+            fixture
+                .service
+                .mappings
+                .start(peer.device_id, &["1".into()])
+                .unwrap();
+        }
+        let mut quest = new_quest("q-remove-first");
+        let mut kept = new_quest("q-keep-edit");
+        let mut moved = new_quest("q-old-move");
+        moved.deleted_at = Some("2000-01-01T00:00:00Z".into());
+        moved.moved_to = Some("q-destination".into());
+        for quest in [&quest, &kept, &moved] {
+            a.service.docs.create_quest("1", quest).unwrap();
+        }
+        let content = peer_frames(&a, &b, &a_peer).await;
+        assert!(content
+            .iter()
+            .any(|frame| matches!(frame, PeerFrame::SpaceUpdates { .. })));
+        if !removal_first {
+            b.receive(&b_peer, content.clone()).await;
+            assert_eq!(b.service.quests.get(&quest.id).unwrap(), quest);
+        }
+        quest.deleted_at = moved.deleted_at.clone();
+        a.service.docs.update_quest("1", &quest).unwrap();
+        assert_eq!(a.service.quests.purge().unwrap(), [quest.id.clone()]);
+        kept.title = "Edit sent with removal".into();
+        a.service.docs.update_quest("1", &kept).unwrap();
+        let removal = peer_frames(&a, &b, &a_peer).await;
+        b.receive(&b_peer, removal).await;
+        let removals = |fixture: &Fixture| {
+            fixture
+                .service
+                .spaces
+                .local_data()
+                .read(|db| db.list_quest_removals("1"))
+                .unwrap()
+        };
+        let marks = removals(&a);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].0, quest.id);
+        let stored = |fixture: &Fixture| fixture.service.quests.find_stored(&quest.id).unwrap();
+        assert!(stored(&b).is_none());
+        assert_eq!(b.service.quests.get(&kept.id).unwrap(), kept);
+        if removal_first {
+            assert!(removals(&b).is_empty());
+        } else {
+            assert_eq!(removals(&b), marks);
+        }
+
+        let (a_dir, b_dir) = (a.app_dir.clone(), b.app_dir.clone());
+        drop((a, b));
+        let a = Fixture::open(&a_dir);
+        let b = Fixture::open(&b_dir);
+        let b_peer = b.peer(
+            &a.service.identity.device_id,
+            &a.service.identity.endpoint_id,
+        );
+        if removal_first {
+            assert!(removals(&b).is_empty());
+        }
+        b.receive(&b_peer, content.clone()).await;
+        assert_eq!(stored(&b).is_some(), removal_first);
+        assert_eq!(b.service.quests.get(&kept.id).unwrap(), kept);
+        kept.title = "Edit from the other peer".into();
+        b.service.docs.update_quest("1", &kept).unwrap();
+        drop(b);
+        let b = Fixture::open(&b_dir);
+        assert_eq!(stored(&b).is_some(), removal_first);
+
+        // The comparison sends the removal from the peer that has the mark.
+        a.exchange(&b, None, || {
+            assert!(stored(&a).is_none());
+            stored(&b).is_none() && a.service.quests.get(&kept.id).unwrap() == kept
+        })
+        .await;
+        drop((a, b));
+        let a = Fixture::open(&a_dir);
+        let b = Fixture::open(&b_dir);
+        let b_peer = b.peer(
+            &a.service.identity.device_id,
+            &a.service.identity.endpoint_id,
+        );
+        b.receive(&b_peer, content).await;
+        for fixture in [&a, &b] {
+            assert!(stored(fixture).is_none());
+            assert_eq!(removals(fixture), marks);
+            assert_eq!(fixture.service.quests.get(&kept.id).unwrap(), kept);
+            assert_eq!(
+                fixture.service.docs.get_quest(&moved.id).unwrap(),
+                Some(moved.clone())
+            );
+        }
+        assert_eq!(
+            a.service.docs.version_vector("1").unwrap(),
+            b.service.docs.version_vector("1").unwrap()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simultaneous_space_renames_converge_in_both_delivery_orders() {
+    for a_first in [false, true] {
+        let a = Fixture::new();
+        let b = Fixture::new();
+        let a_peer = a.peer(
+            &b.service.identity.device_id,
+            &b.service.identity.endpoint_id,
+        );
+        let b_peer = b.peer(
+            &a.service.identity.device_id,
+            &a.service.identity.endpoint_id,
+        );
+        for (fixture, peer) in [(&a, &a_peer), (&b, &b_peer)] {
+            fixture.pin(peer);
+            fixture
+                .service
+                .mappings
+                .start(peer.device_id, &["1".into()])
+                .unwrap();
+        }
+        a.exchange(&b, None, || true).await;
+        for (fixture, name) in [(&a, "Name A"), (&b, "Name B")] {
+            let mut space = fixture.service.docs.space("1").unwrap();
+            space.name = name.into();
+            fixture.service.docs.update_space(&space).unwrap();
+            assert_eq!(fixture.service.docs.space("1").unwrap().name, name);
+        }
+        let from_a = peer_frames(&a, &b, &a_peer).await;
+        let from_b = peer_frames(&b, &a, &b_peer).await;
+        for frames in [&from_a, &from_b] {
+            assert!(frames
+                .iter()
+                .any(|frame| matches!(frame, PeerFrame::SpaceUpdates { .. })));
+        }
+        if a_first {
+            b.receive(&b_peer, from_a).await;
+            a.receive(&a_peer, from_b).await;
+        } else {
+            a.receive(&a_peer, from_b).await;
+            b.receive(&b_peer, from_a).await;
+        }
+        for fixture in [&a, &b] {
+            assert_eq!(fixture.service.docs.space("1").unwrap().name, "Name B");
+        }
+        assert_eq!(
+            a.service.docs.version_vector("1").unwrap(),
+            b.service.docs.version_vector("1").unwrap()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_updates_do_not_send_old_space_membership() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let a_peer = a.peer("peer-a", &b.service.identity.endpoint_id);
+    let b_peer = b.peer("peer-a", &a.service.identity.endpoint_id);
+    let private = new_quest("q-source-only");
+    a.service.docs.create_quest("1", &private).unwrap();
+    let (vector, stale) = a.service.docs.export_peer_updates("1", &[]).unwrap();
+    let path = a.app_dir.join("spaces/1/snapshot.bin");
+    let doc = loro::LoroDoc::new();
+    doc.import(&std::fs::read(&path).unwrap()).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&vector).unwrap();
+    doc.get_map("quests")
+        .insert(&private.id, value[3][0][1].as_str().unwrap())
+        .unwrap();
+    std::fs::write(path, doc.export(loro::ExportMode::Snapshot).unwrap()).unwrap();
+    let bytes = a
+        .service
+        .spaces
+        .local_data()
+        .read(|db| db.quest_snapshot(&private.id))
+        .unwrap()
+        .unwrap();
+    let updates = a.app_dir.join("quests").join(&private.id).join("updates");
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::write(updates.join("legacy.bin"), bytes).unwrap();
+    let legacy_docs = LoroSpaceDocDataSource::new(&a.app_dir).unwrap();
+    let legacy = legacy_docs.export_snapshot("1").unwrap();
+    let legacy_vector = legacy_docs.version_vector("1").unwrap();
+    a.service
+        .docs
+        .move_quest_space(&private.id, "1", "2")
+        .unwrap();
+
+    a.map("1", None);
+    a.pin(&a_peer);
+    b.map("1", None);
+    b.pin(&b_peer);
+    let (tx, rx) = mpsc::channel(2);
+    tx.send(SessionCommand::Forward(PeerFrame::SpaceVersionVector {
+        space_id: "1".into(),
+        version_vector: STANDARD.encode(&vector),
+    }))
+    .await
+    .unwrap();
+    tx.send(SessionCommand::SendUpdates(
+        update_frame(&stale),
+        vector.into(),
+    ))
+    .await
+    .unwrap();
+    drop(tx);
+    assert!(a.send(&a_peer, rx).await.is_empty());
+    let source = a.service.docs.version_vector("1").unwrap();
+    let destination = a.service.docs.version_vector("2").unwrap();
+    a.receive(
+        &a_peer,
+        [
+            PeerFrame::SpaceVersionVector {
+                space_id: "1".into(),
+                version_vector: STANDARD.encode(legacy_vector),
+            },
+            update_frame(&stale),
+            update_frame(&legacy),
+        ],
+    )
+    .await;
+    assert!(a
+        .service
+        .sessions
+        .lock()
+        .unwrap()
+        .peer_version_vectors
+        .is_empty());
+    assert_eq!(a.service.docs.version_vector("1").unwrap(), source);
+    assert_eq!(a.service.docs.version_vector("2").unwrap(), destination);
+    assert!(a
+        .service
+        .sessions
+        .lock()
+        .unwrap()
+        .incoming_updates
+        .is_empty());
+
+    let public = new_quest("q-shared");
+    a.service.docs.create_quest("1", &public).unwrap();
+    let mut removed = new_quest("q-local-purge");
+    removed.deleted_at = Some("2000-01-01T00:00:00Z".into());
+    a.service.docs.create_quest("1", &removed).unwrap();
+    assert_eq!(a.service.quests.purge().unwrap(), [removed.id.clone()]);
+    let frames = peer_frames(&a, &b, &a_peer).await;
+    assert!(frames
+        .iter()
+        .any(|frame| matches!(frame, PeerFrame::SpaceUpdates { .. })));
+    for frame in &frames {
+        if let PeerFrame::SpaceUpdates { updates, .. } = frame {
+            let bytes = STANDARD.decode(updates).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value[0], 4);
+            assert_eq!(value[1], "1");
+            assert_eq!(value[3].as_array().unwrap().len(), 1);
+            assert_eq!(value[3][0][0], public.id);
+            assert_eq!(value[4], serde_json::json!([]));
+            let native: Vec<u8> = serde_json::from_value(value[3][0][2].clone()).unwrap();
+            assert!(!native
+                .windows(private.id.len())
+                .any(|window| window == private.id.as_bytes()));
+        }
+    }
+    let (vector, bytes) = a.service.docs.export_peer_updates("1", &[]).unwrap();
+    let old_version = |bytes: &[u8], version: u32| {
+        let mut values: Vec<serde_json::Value> = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(values[4], serde_json::json!([]));
+        if version == 2 {
+            values.truncate(4);
+        }
+        values[0] = version.into();
+        serde_json::to_vec(&values).unwrap()
+    };
+    let before = b.service.docs.version_vector("1").unwrap();
+    for version in [2, 3] {
+        b.receive(
+            &b_peer,
+            [
+                PeerFrame::SpaceVersionVector {
+                    space_id: "1".into(),
+                    version_vector: STANDARD.encode(old_version(&vector, version)),
+                },
+                update_frame(&old_version(&bytes, version)),
+            ],
+        )
+        .await;
+        assert_eq!(b.service.docs.version_vector("1").unwrap(), before);
+        assert!(b
+            .service
+            .sessions
+            .lock()
+            .unwrap()
+            .peer_version_vectors
+            .is_empty());
+    }
+    b.receive(&b_peer, frames).await;
+    assert_eq!(b.service.quests.get(&public.id).unwrap(), public);
+    assert!(b.service.quests.find_stored(&private.id).unwrap().is_none());
+
+    let (_, bytes) = a.service.docs.export_peer_updates("1", &[]).unwrap();
+    let before = b.service.docs.version_vector("1").unwrap();
+    let mut changed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    changed[3][0][1] = serde_json::json!(Uuid::new_v4().to_string());
+    let mut duplicate: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let item = duplicate[3][0].clone();
+    duplicate[3].as_array_mut().unwrap().push(item);
+    for value in [changed, duplicate] {
+        b.receive(
+            &b_peer,
+            [update_frame(&serde_json::to_vec(&value).unwrap())],
+        )
+        .await;
+        assert_eq!(b.service.docs.version_vector("1").unwrap(), before);
+        assert!(b
+            .service
+            .sessions
+            .lock()
+            .unwrap()
+            .incoming_updates
+            .is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_purge_keeps_a_moved_quest_record() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let a_peer = a.peer("peer-a", &b.service.identity.endpoint_id);
+    let b_peer = b.peer("peer-a", &a.service.identity.endpoint_id);
+    for (fixture, peer) in [(&a, &a_peer), (&b, &b_peer)] {
+        fixture.map("1", None);
+        fixture.pin(peer);
+    }
+
+    let mut moved = new_quest("q-moved");
+    moved.deleted_at = Some("2000-01-01T00:00:00Z".into());
+    moved.moved_to = Some("q-destination".into());
+    a.service.docs.create_quest("1", &moved).unwrap();
+    assert!(a.service.quests.purge().unwrap().is_empty());
+    b.receive(&b_peer, peer_frames(&a, &b, &a_peer).await).await;
+
+    let (_, bytes) = a.service.docs.export_peer_updates("1", &[]).unwrap();
+    let mut data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    data[4] = serde_json::json!([[moved.id, data[3][0][1]]]);
+    data[3] = serde_json::json!([]);
+    let before = b.service.docs.version_vector("1").unwrap();
+    b.receive(&b_peer, [update_frame(&serde_json::to_vec(&data).unwrap())])
+        .await;
+    assert_eq!(b.service.docs.version_vector("1").unwrap(), before);
+    assert_eq!(b.service.docs.list_quests("1").unwrap(), [moved]);
 }
 
 #[test]
