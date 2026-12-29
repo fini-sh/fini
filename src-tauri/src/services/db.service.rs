@@ -182,6 +182,18 @@ impl DbPool {
     pub fn connection(&self) -> DbConnection {
         self.get().expect("database connection")
     }
+
+    pub(crate) fn list_quest_recovery(&self) -> Result<Vec<serde_json::Value>, String> {
+        use crate::schema::quest_recovery;
+        quest_recovery::table
+            .order(quest_recovery::quest_id)
+            .select(quest_recovery::data)
+            .load::<String>(&mut self.get()?)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|row| serde_json::from_str(&row).map_err(|error| error.to_string()))
+            .collect()
+    }
 }
 
 /// A write transaction for code whose errors are `String`s (the

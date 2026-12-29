@@ -577,6 +577,17 @@ fn startup_status(owner: tauri::State<CoreStartup>) -> StartupStatus {
 }
 
 #[cfg(feature = "ui-plane")]
+#[tauri::command]
+async fn quest_list_recovery(
+    pool: tauri::State<'_, DbPool>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let pool = pool.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || pool.list_quest_recovery())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[cfg(feature = "ui-plane")]
 #[tauri::command(async)]
 async fn startup_wait(owner: tauri::State<'_, CoreStartup>) -> Result<StartupStatus, String> {
     let mut status = owner.status.subscribe();
@@ -674,6 +685,10 @@ fn start_data_services(
     bluetooth.set_link_handlers(handlers);
 
     app.state::<CoreStartup>().check_running()?;
+    #[cfg(mobile)]
+    if let Err(error) = services::notification::stop_recovered_alarms(app, &pool) {
+        log::warn!("Fini could not stop the previous alarms for quest recovery: {error}");
+    }
     // Publish only after the required owners have all been constructed.
     app.manage(pool.clone());
     app.manage(docs.clone());
@@ -898,6 +913,7 @@ pub fn start() {
             set_theme_mode,
             sync_native_theme,
             startup_status,
+            quest_list_recovery,
             startup_wait,
             startup_start,
             space_status,

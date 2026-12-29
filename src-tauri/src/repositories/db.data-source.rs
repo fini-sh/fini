@@ -74,6 +74,7 @@ pub trait DbSession {
     fn list_mappings(&mut self) -> Result<Vec<SpaceMapping>, String>;
     fn list_snoozes(&mut self) -> Result<Vec<NotificationSnooze>, String>;
     fn list_quest_removals(&mut self, space: &str) -> Result<Vec<(String, String)>, String>;
+    fn quest_recovery_ids(&mut self) -> Result<std::collections::BTreeSet<String>, String>;
     fn find_setting(&mut self, key: &str) -> Result<Option<String>, String>;
     fn write(&mut self, value: LocalWrite) -> Result<(), String>;
 }

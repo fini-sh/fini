@@ -1003,6 +1003,7 @@ impl ReminderService {
         diesel::select(diesel::dsl::exists(
             focus_history::table
                 .filter(focus_history::quest_id.eq(&quest.id))
+                .filter(focus_history::space_id.eq(&quest.space_id))
                 .filter(focus_history::trigger.eq("reminder"))
                 .filter(focus_history::created_at.eq(at)),
         ))
@@ -1553,6 +1554,50 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.folder);
         }
+    }
+
+    #[test]
+    fn reminder_uses_focus_history_in_the_quest_space() {
+        let f = Fixture::new();
+        let quest = f.create();
+        let reminder = f.reminders.update_due_reminder(&quest.id).unwrap();
+        let at = reminder
+            .moment(&quest)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let other_space = if quest.space_id == "1" { "2" } else { "1" };
+        f.quests
+            .record_focus_history(&quest.id, other_space, "reminder", Some(&at))
+            .unwrap();
+        assert!(!f.service.has_focus_history(&quest, &reminder).unwrap());
+        f.quests
+            .record_focus_history(&quest.id, &quest.space_id, "reminder", Some(&at))
+            .unwrap();
+        assert!(f.service.has_focus_history(&quest, &reminder).unwrap());
+    }
+
+    #[test]
+    fn a_quest_move_keeps_reminder_history_with_the_quest() {
+        let f = Fixture::new();
+        let quest = f.create();
+        let reminder = f.reminders.update_due_reminder(&quest.id).unwrap();
+        let at = reminder
+            .moment(&quest)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        f.quests
+            .record_focus_history(&quest.id, &quest.space_id, "reminder", Some(&at))
+            .unwrap();
+        let destination = if quest.space_id == "1" { "2" } else { "1" };
+        let (moved, _) = f
+            .docs
+            .move_quest_space(&quest.id, &quest.space_id, destination)
+            .unwrap();
+        assert_eq!(f.quests.get(&quest.id).unwrap().space_id, destination);
+        assert_eq!(f.reminders.get(&reminder.id).unwrap().quest_id, quest.id);
+        assert!(f.service.has_focus_history(&moved, &reminder).unwrap());
     }
 
     #[test]

@@ -287,7 +287,7 @@ pub fn export_backup(
             return Err("one or more selected spaces were not found".to_string());
         }
         let mut snapshots = BTreeMap::new();
-        let mut quest_ids = HashSet::new();
+        let mut quest_spaces = BTreeMap::new();
         let mut mark_count = 0;
         for space in &mut selected_spaces {
             let bytes = repository.export_backup_snapshot(&space.id, db)?;
@@ -297,7 +297,7 @@ pub fn export_backup(
             space.created_at = captured.created_at;
             mark_count += marks.len();
             for quest in quests {
-                if !quest_ids.insert(quest.id) {
+                if quest_spaces.insert(quest.id, space.id.clone()).is_some() {
                     return Err("The backup has the same quest in two spaces.".into());
                 }
             }
@@ -306,7 +306,7 @@ pub fn export_backup(
         let reminders = db
             .list_reminders()?
             .into_iter()
-            .filter(|row| quest_ids.contains(&row.quest_id))
+            .filter(|row| quest_spaces.contains_key(&row.quest_id))
             .collect::<Vec<_>>();
         let reminder_ids = reminders
             .iter()
@@ -315,12 +315,12 @@ pub fn export_backup(
         Ok((
             selected_spaces,
             snapshots,
-            quest_ids.len(),
+            quest_spaces.len(),
             mark_count,
             reminders,
             db.list_focus_history()?
                 .into_iter()
-                .filter(|row| quest_ids.contains(&row.quest_id))
+                .filter(|row| quest_spaces.get(&row.quest_id) == Some(&row.space_id))
                 .collect::<Vec<_>>(),
             db.list_snoozes()?
                 .into_iter()
@@ -486,6 +486,16 @@ pub(crate) fn import_backup_data(
 ) -> Result<(BackupImportResult, Vec<String>, Vec<NotificationSnooze>), String> {
     let archive = open_zip(path)?;
     let selected = archive.selected_quests();
+    let recovered = spaces.local_data().read(|db| db.quest_recovery_ids())?;
+    if selected.iter().any(|quest| {
+        recovered.contains(&quest.id)
+            || quest
+                .moved_to
+                .as_ref()
+                .is_some_and(|id| recovered.contains(id))
+    }) {
+        return Err("This backup contains a quest or move destination in local recovery. Fini did not import it.".into());
+    }
     let local_spaces = spaces.list()?;
     let map = space_map(&local_spaces, &archive.spaces, mappings)?;
     if archive
@@ -1287,6 +1297,42 @@ mod tests {
         ) -> Result<(), String> {
             self.db.write_session(work)
         }
+    }
+
+    #[test]
+    fn selected_backup_keeps_only_focus_in_the_selected_space() {
+        let folder = ArchiveFolder::new("selected-focus-test").unwrap();
+        let docs = Arc::new(LoroSpaceDocDataSource::new(&folder.0).unwrap());
+        let db = Arc::new(DieselDbDataSource::new(DbPool::open_for_test(
+            &folder.0.join("source.db"),
+        )));
+        let spaces = SpaceRepository::new(docs.clone(), db.clone());
+        let quests = QuestRepository::new(docs, db);
+        let quest = quests
+            .create(
+                serde_json::from_value(serde_json::json!({
+                    "space_id": "1", "title": "Backup quest",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        quests
+            .record_focus_history(&quest.id, "1", "manual", None)
+            .unwrap();
+        quests
+            .record_focus_history(&quest.id, "2", "reminder", None)
+            .unwrap();
+        let path = folder.0.join("selected.zip");
+        export_backup(&spaces, &path, &["1".to_string()]).unwrap();
+        let archive = open_zip(&path).unwrap();
+        let mut conn =
+            SqliteConnection::establish(path_str(&archive._folder.0.join(BACKUP_DB_NAME)).unwrap())
+                .unwrap();
+        let rows = focus_history::table
+            .select((focus_history::space_id, focus_history::trigger))
+            .load::<(String, String)>(&mut conn)
+            .unwrap();
+        assert_eq!(rows, [("1".to_string(), "manual".to_string())]);
     }
 
     #[test]

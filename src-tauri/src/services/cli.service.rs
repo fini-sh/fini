@@ -113,6 +113,8 @@ struct FocusSetArgs {
 enum QuestCommand {
     List(QuestListArgs),
     Get(IdArg),
+    #[command(about = "Show quest copies kept in local recovery")]
+    Recovery,
     Create(QuestCreateArgs),
     Update(QuestUpdateArgs),
     Complete(IdArg),
@@ -555,6 +557,13 @@ fn execute(cli: Cli) -> CliResult<i32> {
         print_output(&value, cli.json).map_err(CliError::runtime)?;
         return Ok(EXIT_SUCCESS);
     }
+    if matches!(&cli.command, Some(Command::Quest { command }) if matches!(**command, QuestCommand::Recovery))
+    {
+        let pool = DbPool::open_read_only(&db_default_path()).map_err(CliError::runtime)?;
+        let value = to_json(pool.list_quest_recovery().map_err(CliError::runtime)?)?;
+        print_output(&value, true).map_err(CliError::runtime)?;
+        return Ok(EXIT_SUCCESS);
+    }
     if should_run_auto_update() {
         maybe_auto_update();
     }
@@ -625,6 +634,7 @@ fn receive_focus(ctx: &CliContext, command: FocusCommand) -> CliResult<Value> {
 
 fn receive_quest(ctx: &CliContext, command: QuestCommand) -> CliResult<Value> {
     match command {
+        QuestCommand::Recovery => unreachable!("recovery reads use a read-only database"),
         QuestCommand::List(args) => {
             let mut input = ListQuestsInput::default();
             input.filter.status = args

@@ -439,6 +439,15 @@ impl LoroSpaceDocDataSource {
             let _lock = self.docs.lock().map_err(|e| e.to_string())?;
             let key = Self::quest_device_key(&quest.id);
             if let Some(db) = db.as_deref_mut() {
+                let recovered = db.quest_recovery_ids()?;
+                if recovered.contains(&quest.id)
+                    || quest
+                        .moved_to
+                        .as_ref()
+                        .is_some_and(|id| recovered.contains(id))
+                {
+                    return Err("This quest or its move destination is in local recovery.".into());
+                }
                 self.read_space_snapshot(space, db)?;
                 if let Some(row) = db
                     .quest_spaces(None)?
@@ -828,7 +837,7 @@ impl LoroSpaceDocDataSource {
         Self::write_peer_data(space, data, quests, db)
     }
 
-    fn read_peer_vector(space: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    fn read_peer_vector(space: &str, bytes: &[u8]) -> Result<PeerData<QuestVector>, String> {
         let mut data: PeerData<QuestVector> =
             serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         let mut ids = Self::removal_ids(space, &data.4)?;
@@ -846,7 +855,17 @@ impl LoroSpaceDocDataSource {
         }
         data.3.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         data.4.sort_unstable();
-        serde_json::to_vec(&data).map_err(|error| error.to_string())
+        Ok(data)
+    }
+
+    fn peer_vector_without_recovery(
+        mut peer: PeerData<QuestVector>,
+        db: &mut dyn DbSession,
+    ) -> Result<Vec<u8>, String> {
+        let recovered = db.quest_recovery_ids()?;
+        peer.3.retain(|(id, _, _)| !recovered.contains(id));
+        peer.4.retain(|(id, _)| !recovered.contains(id));
+        serde_json::to_vec(&peer).map_err(|error| error.to_string())
     }
 
     fn peer_snapshots(&self, space: &str, db: &mut dyn DbSession) -> Result<Vec<u8>, String> {
@@ -865,12 +884,15 @@ impl LoroSpaceDocDataSource {
         quests: Vec<T>,
         db: &mut dyn DbSession,
     ) -> Result<Vec<u8>, String> {
+        let recovered = db.quest_recovery_ids()?;
+        let mut removals = db.list_quest_removals(space)?;
+        removals.retain(|(id, _)| !recovered.contains(id));
         serde_json::to_vec(&PeerData(
             Self::PEER_VERSION,
             space.into(),
             data,
             quests,
-            db.list_quest_removals(space)?,
+            removals,
         ))
         .map_err(|error| error.to_string())
     }
@@ -936,9 +958,24 @@ impl LoroSpaceDocDataSource {
                 .map(|(id, space, number, _)| (id, (space, number)))
                 .collect();
             let mut current_quests = Vec::new();
+            let recovered = db.quest_recovery_ids()?;
             for (id, number, native) in quests {
-                if db.quest_is_removed(&id, space)? {
+                if recovered.contains(&id) || db.quest_is_removed(&id, space)? {
                     continue;
+                }
+                if !recovered.is_empty() {
+                    let (quest, _) = super::LoroQuestDocDataSource::read_contents(
+                        &Self::read_full_doc(&native)?,
+                        &id,
+                        space,
+                    )?;
+                    if quest
+                        .moved_to
+                        .as_ref()
+                        .is_some_and(|id| recovered.contains(id))
+                    {
+                        continue;
+                    }
                 }
                 let owner = db.find_setting(&Self::quest_device_key(&id))?;
                 let first_share = db.find_setting(&Self::quest_device_number_key(&id))?;
@@ -979,7 +1016,10 @@ impl LoroSpaceDocDataSource {
                 // A removal cannot set the first share. If content arrives later,
                 // its quest number can be recorded. The next comparison with a
                 // peer that has the removal mark sends the removal again.
-                if db.quest_is_removed(&id, space)? || !db.quest_is_shared(&id, space, &number)? {
+                if recovered.contains(&id)
+                    || db.quest_is_removed(&id, space)?
+                    || !db.quest_is_shared(&id, space, &number)?
+                {
                     continue;
                 }
                 if let Some((placed_space, placed_number)) = placements.get(&id) {
@@ -1967,7 +2007,9 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
 
     fn compare_version_vector(&self, space_id: &str, peer: &[u8]) -> Result<bool, String> {
         if self.local_data()?.is_some() {
-            return Ok(self.version_vector(space_id)? == Self::read_peer_vector(space_id, peer)?);
+            return self
+                .compare_peer_vector(space_id, peer)?
+                .ok_or_else(|| "The peer vector does not agree.".into());
         }
         let (version, id, vectors): (u32, String, VersionVectors) =
             serde_json::from_slice(peer).map_err(|e| e.to_string())?;
@@ -1988,7 +2030,12 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
         let Ok(peer) = Self::read_peer_vector(space_id, peer) else {
             return Ok(None);
         };
-        Ok(Some(self.version_vector(space_id)? == peer))
+        let local = self.local_data()?.ok_or("The space needs a database.")?;
+        local.read(|db| {
+            Ok(Some(
+                self.peer_vector(space_id, db)? == Self::peer_vector_without_recovery(peer, db)?,
+            ))
+        })
     }
 
     fn export_peer_updates(
@@ -2002,6 +2049,9 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
         self.write_space_data(|db| {
             let db = db.ok_or("The space needs a database.")?;
             let vector = self.peer_vector(space_id, db)?;
+            let peer = peer
+                .map(|peer| Self::peer_vector_without_recovery(peer, db))
+                .transpose()?;
             let bytes = if peer.as_ref() == Some(&vector) {
                 Vec::new()
             } else {

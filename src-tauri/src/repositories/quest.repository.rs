@@ -364,16 +364,18 @@ impl QuestRepository {
         let rows = self.db.read(|db| db.list_focus_history())?;
         let mut moments = HashMap::new();
         for row in rows {
-            match self.docs.get_quest(&row.quest_id)? {
-                None => {}
-                Some(_) => {
-                    if let Some(at) = parse_utc_timestamp(&row.created_at) {
-                        moments
-                            .entry(row.quest_id)
-                            .and_modify(|old: &mut DateTime<Utc>| *old = (*old).max(at))
-                            .or_insert(at);
-                    }
-                }
+            if self
+                .docs
+                .get_quest(&row.quest_id)?
+                .is_none_or(|quest| quest.space_id != row.space_id)
+            {
+                continue;
+            }
+            if let Some(at) = parse_utc_timestamp(&row.created_at) {
+                moments
+                    .entry(row.quest_id)
+                    .and_modify(|old: &mut DateTime<Utc>| *old = (*old).max(at))
+                    .or_insert(at);
             }
         }
         Ok(moments)
