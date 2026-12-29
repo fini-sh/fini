@@ -185,7 +185,7 @@ pub fn setup_notification_channel(app: &AppHandle) {
 }
 
 /// Derive a stable i32 notification ID from a reminder UUID string.
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(not(target_os = "linux"))]
 fn notification_id_from_reminder(reminder_id: &str) -> i32 {
     let bytes = reminder_id.as_bytes();
     let mut h: i32 = 0x1505i32;
@@ -631,74 +631,6 @@ pub fn cancel_reminder(app: &AppHandle, scheduled_notification_id: &str) {
     }
     #[cfg(not(mobile))]
     let _ = (app, scheduled_notification_id);
-}
-
-/// Stop the old device alarms before the reminder service starts. A failed
-/// cancellation keeps its recovery row open for the next startup.
-#[cfg(mobile)]
-pub(crate) fn stop_recovered_alarms(app: &AppHandle, pool: &DbPool) -> Result<(), String> {
-    stop_recovered_alarms_with(pool, |ids| {
-        app.notification()
-            .cancel(ids)
-            .map_err(|error| error.to_string())
-    })
-}
-
-#[cfg(any(mobile, test))]
-pub(crate) fn stop_recovered_alarms_with(
-    pool: &DbPool,
-    mut stop: impl FnMut(Vec<i32>) -> Result<(), String>,
-) -> Result<(), String> {
-    use crate::schema::{quest_recovery, reminders};
-    use crate::services::db::WriteTransaction;
-    use diesel::prelude::*;
-    use std::collections::BTreeSet;
-
-    #[derive(serde::Deserialize)]
-    struct RecoveryAlarms {
-        reminders: Vec<Reminder>,
-    }
-
-    pool.get()?.write_transaction(|conn| {
-        let rows: Vec<(String, String)> = quest_recovery::table
-            .filter(quest_recovery::alarms_stopped.eq(false))
-            .select((quest_recovery::quest_id, quest_recovery::data))
-            .load(conn)
-            .map_err(|error| error.to_string())?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let live = reminders::table
-            .select(Reminder::as_select())
-            .load::<Reminder>(conn)
-            .map_err(|error| error.to_string())?;
-        let ids = |row: &Reminder| {
-            row.scheduled_notification_id
-                .as_deref()
-                .and_then(|id| id.parse::<i32>().ok())
-                .into_iter()
-                .chain(std::iter::once(notification_id_from_reminder(&row.id)))
-        };
-        let live = live.iter().flat_map(ids).collect::<BTreeSet<_>>();
-        for (quest_id, data) in rows {
-            let data: RecoveryAlarms =
-                serde_json::from_str(&data).map_err(|error| error.to_string())?;
-            let old = data
-                .reminders
-                .iter()
-                .flat_map(ids)
-                .filter(|id| !live.contains(id))
-                .collect::<BTreeSet<_>>();
-            if !old.is_empty() {
-                stop(old.into_iter().collect())?;
-            }
-            diesel::update(quest_recovery::table.find(quest_id))
-                .set(quest_recovery::alarms_stopped.eq(true))
-                .execute(conn)
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
-    })
 }
 
 /// Abort the in-process timer for a reminder (desktop only).

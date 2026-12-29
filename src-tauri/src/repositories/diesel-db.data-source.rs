@@ -3,7 +3,7 @@ use super::{DbDataSource, DbSession, LocalWrite};
 use crate::models::*;
 use crate::schema::{
     channels, focus_history, notification_snoozes, pair_space_mappings, paired_devices,
-    quest_recovery, quest_spaces, reminders, settings, spaces,
+    quest_spaces, reminders, settings, spaces,
 };
 use crate::services::db::{DbPool, WriteTransaction};
 use diesel::prelude::*;
@@ -172,14 +172,6 @@ impl DbSession for DieselSession<'_> {
             .load(self.conn)
             .map_err(|e| e.to_string())
     }
-    fn quest_recovery_ids(&mut self) -> Result<std::collections::BTreeSet<String>, String> {
-        quest_recovery::table
-            .select(quest_recovery::quest_id)
-            .load::<String>(self.conn)
-            .map(|rows| rows.into_iter().collect())
-            .map_err(|error| error.to_string())
-    }
-
     fn list_quest_removals(&mut self, space: &str) -> Result<Vec<(String, String)>, String> {
         let prefix = format!("{QUEST_REMOVED}{space}/");
         let rows = settings::table

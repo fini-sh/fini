@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
-import { invoke } from "@tauri-apps/api/core";
+import { computed, watch } from "vue";
 import { LoadState, type StartupStatus } from "./utils/loading";
 import IncomingSpaceResolutionDialog from "./components/settings/device/IncomingSpaceResolutionDialog.vue";
 import ToastStack from "./components/ToastStack.vue";
@@ -15,38 +14,13 @@ import { useNotificationActions } from "./composables/useNotificationActions";
 const props = defineProps<{ startup: StartupStatus }>();
 const emit = defineEmits<{ start: [] }>();
 const available = computed(() => props.startup.state === LoadState.Ready && props.startup.recovery === null && props.startup.error === null);
-interface RecoveredQuest {
-  quest_id: string;
-  spaces: { id: string; name: string }[];
-  copies: { quest: { title: string; space_id: string }; occurrences: Record<string, unknown> }[];
-  source_folder: string;
-  reminders: unknown[];
-  snoozes: unknown[];
-  focus_history: unknown[];
-}
-const recovered = ref<RecoveredQuest[]>([]);
-const recoveryError = ref(false);
 const renderFlags = computed(() => ({
   available: available.value,
   loading: props.startup.state === LoadState.Loading && props.startup.recovery === null,
-  questRecovery: recovered.value.length > 0,
 }));
 const title = computed(() => props.startup.recovery?.title ?? "Fini cannot start");
 const message = computed(() => props.startup.recovery?.message ?? props.startup.error ?? "Startup did not complete. Start again to continue.");
 function start() { emit("start"); }
-function showData(value: unknown) { return JSON.stringify(value, null, 2); }
-
-watch(available, async (ready, _, onCleanup) => {
-  if (!ready) return;
-  let active = true;
-  onCleanup(() => { active = false; });
-  try {
-    const rows = await invoke<RecoveredQuest[]>("quest_list_recovery");
-    if (active) recovered.value = rows;
-  } catch {
-    if (active) recoveryError.value = true;
-  }
-}, { immediate: true });
 
 useNotificationActions(available);
 watch(available, async (ready, _, onCleanup) => {
@@ -93,20 +67,6 @@ watch(available, async (ready, _, onCleanup) => {
       <SpacePicker />
     </nav>
     <main class="content">
-      <p v-if="recoveryError" role="status">Fini could not read local quest recovery.</p>
-      <details v-if="renderFlags.questRecovery" class="mb-4 rounded border border-base-300 p-3">
-        <summary>Quest recovery ({{ recovered.length }})</summary>
-        <p>Fini kept these quest copies on this device. They are read-only and do not sync. Their reminders are not active.</p>
-        <details v-for="record in recovered" :key="record.quest_id" class="mt-3">
-          <summary>{{ record.copies[0]?.quest.title }} · {{ record.copies.length }} {{ record.copies.length === 1 ? "copy" : "copies" }}</summary>
-          <p class="break-all">Quest ID: {{ record.quest_id }} · Source files: {{ record.source_folder }}</p>
-          <details v-for="copy in record.copies" :key="copy.quest.space_id">
-            <summary>{{ record.spaces.find((space) => space.id === copy.quest.space_id)?.name ?? copy.quest.space_id }} · {{ copy.quest.title }}</summary>
-            <pre class="whitespace-pre-wrap break-words">{{ showData(copy) }}</pre>
-          </details>
-          <details><summary>Reminders and Focus history</summary><pre class="whitespace-pre-wrap break-words">{{ showData({ reminders: record.reminders, snoozes: record.snoozes, focus_history: record.focus_history }) }}</pre></details>
-        </details>
-      </details>
       <router-view />
     </main>
     <IncomingSpaceResolutionDialog />

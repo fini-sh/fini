@@ -789,74 +789,6 @@ fn migration_33_keeps_shared_quest_edits() {
 }
 
 #[test]
-fn migration_33_keeps_recovery_out_of_peer_data() {
-    use crate::models::ChannelKind;
-    use crate::repositories::space_doc_data_source::SpacePeer;
-    use crate::repositories::{DbDataSource, DieselDbDataSource};
-    use std::sync::Arc;
-
-    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let [sender, receiver] = dirs.each_ref().map(|dir| {
-        let path = dir.path().join("fini.db");
-        let mut conn = open_prior_db(&path, "00000000000031");
-        conn.batch_execute(
-            "INSERT INTO quests (id, space_id, title) VALUES ('duplicate', '1', 'Do not share');
-             INSERT INTO paired_devices (peer_device_id, display_name, paired_at, endpoint_id)
-                VALUES ('peer', 'Peer', '2025-01-01T00:00:00Z', 'peer-key');
-             INSERT INTO pair_space_mappings (peer_device_id, space_id, enabled_at, last_synced_at)
-                VALUES ('peer', '1', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
-             INSERT INTO channels (device_id, channel_kind, enabled, configured_at)
-                VALUES ('peer', 'network', 1, '2025-01-01T00:00:00Z');",
-        )
-        .unwrap();
-        conn.run_pending_migrations(super::Migrations::new(&path).through_space_docs())
-            .unwrap();
-        path
-    });
-    let mut conn = SqliteConnection::establish(sender.to_str().unwrap()).unwrap();
-    conn.batch_execute("INSERT INTO settings (key, value) VALUES ('quest.removed.1/duplicate', 'v32/1/duplicate');").unwrap();
-    drop(conn);
-    std::fs::copy(
-        dirs[0].path().join("spaces/1/snapshot.bin"),
-        dirs[0].path().join("spaces/2/snapshot.bin"),
-    )
-    .unwrap();
-    let [(pool, a), (_, b)] = [sender, receiver].map(|path| {
-        let pool = super::DbPool::open_for_test(&path);
-        let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(pool.clone()));
-        let docs = LoroSpaceDocDataSource::new(path.parent().unwrap()).unwrap();
-        docs.set_local_data(db);
-        (pool, docs)
-    });
-    let recovered = pool.list_quest_recovery().unwrap();
-    assert_eq!(recovered.len(), 1);
-    let peer = SpacePeer {
-        device_id: "peer",
-        key: "peer-key",
-        kind: ChannelKind::Network,
-        local_key: "local-key",
-    };
-    let mut unrelated = b.get_quest("duplicate").unwrap().unwrap();
-    unrelated.id = "unrelated".into();
-    unrelated.title = "Shared quest without duplicate copies".into();
-    b.create_quest("1", &unrelated).unwrap();
-    let (_, bytes) = b.export_peer_updates("1", &[]).unwrap();
-    a.import_peer_updates("1", &bytes, &peer).unwrap().unwrap();
-    assert_eq!(a.get_quest("duplicate").unwrap(), None);
-    assert_eq!(a.get_quest("unrelated").unwrap(), Some(unrelated));
-    assert_eq!(pool.list_quest_recovery().unwrap(), recovered);
-    let (vector, bytes) = a.export_peer_updates("1", &[]).unwrap();
-    for data in [vector, bytes] {
-        let data: serde_json::Value = serde_json::from_slice(&data).unwrap();
-        let quests = data[3].as_array().unwrap();
-        assert_eq!(quests.len(), 1);
-        assert_eq!(quests[0][0], "unrelated");
-        assert_eq!(data[4], serde_json::json!([]));
-    }
-    assert!(pool.connection().batch_execute("INSERT INTO quest_spaces (quest_id, space_id, quest_number) VALUES ('duplicate', '1', 'v32/1/duplicate');").is_err());
-}
-
-#[test]
 fn read_selected_space_status() {
     use crate::models::{ListQuestsInput, QuestFilter, UpdateSpaceInput};
     use crate::repositories::{
@@ -1372,20 +1304,14 @@ fn migration_33_keeps_changed_source_and_output_files() {
 }
 
 #[test]
-fn migration_33_does_not_replace_two_copies_with_one_quest() {
-    for case in ["same", "different", "deleted", "moved"] {
-        check_recovered_copies(case);
-    }
-}
-
-fn check_recovered_copies(case: &str) {
+fn migration_33_keeps_one_live_quest_with_matching_occurrences() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fini.db");
     let mut conn = open_prior_db(&path, "00000000000031");
     conn.batch_execute(
-        "INSERT INTO quests (id, space_id, title) VALUES ('quest', '1', 'First title');
+        "INSERT INTO quests (id, space_id, title) VALUES ('quest', '1', 'Current title');
          INSERT INTO quest_occurrences (quest_id, period_key, status)
-            VALUES ('quest', '2026-01-01', 'completed');",
+         VALUES ('quest', '2025-01-03', 'completed');",
     )
     .unwrap();
     conn.run_pending_migrations(super::Migrations::new(&path).through_space_docs())
@@ -1397,435 +1323,101 @@ fn check_recovered_copies(case: &str) {
     let doc = loro::LoroDoc::new();
     doc.import(&first_bytes).unwrap();
     doc.get_map("meta").insert("name", "Family").unwrap();
-    let quest = doc.get_map("quests").ensure_mergeable_map("quest").unwrap();
-    let day = doc
-        .get_map("occurrences")
-        .ensure_mergeable_map("quest/2026-01-01")
-        .unwrap();
-    if case != "same" {
-        quest.insert("title", "Other title").unwrap();
-        day.insert("title", "Other occurrence").unwrap();
-    }
-    if matches!(case, "deleted" | "moved") {
-        quest.insert("deleted_at", "2026-01-01T00:00:00Z").unwrap();
-    }
-    if case == "moved" {
-        quest.insert("moved_to", "other-id").unwrap();
-    }
-    let second_bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
-    std::fs::write(&second, &second_bytes).unwrap();
-    let pool = super::DbPool::open_for_test(&path);
-    let recovered = pool.list_quest_recovery().unwrap();
-    assert_eq!(recovered.len(), 1);
-    let record = &recovered[0];
-    let copy = &record["copies"];
-    assert_eq!(copy.as_array().unwrap().len(), 2);
-    assert_eq!(copy[0]["quest"]["space_id"], "1");
-    assert_eq!(copy[1]["quest"]["space_id"], "2");
-    assert_eq!(copy[0]["quest"]["title"], "First title");
-    assert_eq!(
-        copy[1]["quest"]["title"],
-        if case == "same" {
-            "First title"
-        } else {
-            "Other title"
-        }
-    );
-    assert_eq!(copy[0]["occurrences"]["2026-01-01"]["status"], "completed");
-    assert_eq!(
-        copy[1]["occurrences"]["2026-01-01"]["title"],
-        if case == "same" {
-            serde_json::Value::Null
-        } else {
-            serde_json::json!("Other occurrence")
-        }
-    );
-    let old = dir.path().join(record["source_folder"].as_str().unwrap());
-    assert_eq!(
-        std::fs::read(old.join("1/snapshot.bin")).unwrap(),
-        first_bytes
-    );
-    assert_eq!(
-        std::fs::read(old.join("2/snapshot.bin")).unwrap(),
-        second_bytes
-    );
-    assert_eq!(
-        crate::schema::quest_spaces::table
-            .count()
-            .get_result::<i64>(&mut pool.connection())
-            .unwrap(),
-        0
-    );
-    assert!(!dir.path().join(".fini-migration-33.json").exists());
-    drop(pool);
-    assert_eq!(
-        super::DbPool::open_for_test(&path)
-            .list_quest_recovery()
-            .unwrap(),
-        recovered
-    );
-}
-
-#[test]
-fn migration_33_does_not_select_a_duplicate_move_destination() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("fini.db");
-    let mut conn = open_prior_db(&path, "00000000000031");
-    conn.batch_execute(
-        "INSERT INTO quests (id, space_id, title) VALUES
-            ('quest', '1', 'Live quest'), ('old-quest', '2', 'Moved quest');",
-    )
-    .unwrap();
-    conn.run_pending_migrations(super::Migrations::new(&path).through_space_docs())
-        .unwrap();
-    drop(conn);
-    let first = dir.path().join("spaces/1/snapshot.bin");
-    let second = dir.path().join("spaces/2/snapshot.bin");
-    let first_bytes = std::fs::read(&first).unwrap();
-
-    let doc = loro::LoroDoc::new();
-    doc.import(&std::fs::read(&second).unwrap()).unwrap();
-    let quests = doc.get_map("quests");
-    let first_doc = loro::LoroDoc::new();
-    first_doc.import(&first_bytes).unwrap();
-    let original = first_doc
-        .get_map("quests")
+    doc.get_map("quests")
         .ensure_mergeable_map("quest")
+        .unwrap()
+        .insert("deleted_at", "2025-01-04T00:00:00Z")
         .unwrap();
-    let copy = quests.ensure_mergeable_map("quest").unwrap();
-    for key in [
-        "title",
-        "status",
-        "energy",
-        "priority",
-        "order_rank",
-        "created_at",
-        "updated_at",
-    ] {
-        match original.get(key).unwrap() {
-            loro::ValueOrContainer::Value(value) => copy.insert(key, value).unwrap(),
-            loro::ValueOrContainer::Container(loro::Container::Text(text)) => {
-                copy.insert(key, text.to_string()).unwrap();
-            }
-            _ => panic!("Expected a quest value for {key}."),
-        }
-    }
-    for id in ["quest", "old-quest"] {
-        quests
+    let second_bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
+    let unsafe_copies = [
+        ("occurrences", "quest/2025-01-03", "title", "A change"),
+        ("quests", "quest", "moved_to", "another-quest"),
+    ];
+    for (map, id, key, value) in unsafe_copies {
+        let doc = loro::LoroDoc::new();
+        doc.import(&second_bytes).unwrap();
+        doc.get_map(map)
             .ensure_mergeable_map(id)
             .unwrap()
-            .insert("deleted_at", "2026-01-01T00:00:00Z")
+            .insert(key, value)
             .unwrap();
+        let changed_bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
+        std::fs::write(&second, &changed_bytes).unwrap();
+        let error = try_open_db_at_path(&path).err().unwrap();
+        assert!(error.contains("More than one space contains quest quest"));
+        assert_eq!(std::fs::read(&second).unwrap(), changed_bytes);
+        assert!(!dir.path().join("quests").exists());
     }
-    quests
-        .ensure_mergeable_map("old-quest")
-        .unwrap()
-        .insert("moved_to", "quest")
-        .unwrap();
-    let second_bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
+
     std::fs::write(&second, &second_bytes).unwrap();
-    let pool = super::DbPool::open_for_test(&path);
-    let rows = pool.list_quest_recovery().unwrap();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["quest_id"], "old-quest");
-    assert_eq!(rows[0]["copies"][0]["quest"]["moved_to"], "quest");
-    assert_eq!(rows[1]["quest_id"], "quest");
-    assert_eq!(rows[1]["copies"].as_array().unwrap().len(), 2);
-    let old = dir.path().join(rows[1]["source_folder"].as_str().unwrap());
+
+    let mut conn = try_open_db_at_path(&path).unwrap();
+    use crate::schema::quest_spaces;
     assert_eq!(
-        std::fs::read(old.join("1/snapshot.bin")).unwrap(),
+        quest_spaces::table
+            .select((quest_spaces::quest_id, quest_spaces::space_id))
+            .load::<(String, String)>(&mut conn)
+            .unwrap(),
+        vec![("quest".into(), "1".into())]
+    );
+    let docs = LoroSpaceDocDataSource::new(dir.path()).unwrap();
+    let doc = loro::LoroDoc::new();
+    doc.import(&first_bytes).unwrap();
+    let (_, _, marks) = crate::services::backup::Archive::read_space_doc("1", &doc).unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].status.as_deref(), Some("completed"));
+    assert_eq!(docs.list_occurrences("1").unwrap(), marks);
+    let archive = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("old-spaces"))
+        .find(|path| path.is_dir())
+        .unwrap();
+    assert_eq!(
+        std::fs::read(archive.join("1/snapshot.bin")).unwrap(),
         first_bytes
     );
     assert_eq!(
-        std::fs::read(old.join("2/snapshot.bin")).unwrap(),
+        std::fs::read(archive.join("2/snapshot.bin")).unwrap(),
         second_bytes
     );
-    assert_eq!(
-        crate::schema::quest_spaces::table
-            .count()
-            .get_result::<i64>(&mut pool.connection())
-            .unwrap(),
-        0
-    );
-    assert!(!dir.path().join(".fini-migration-33.json").exists());
+    drop(conn);
+    drop(try_open_db_at_path(&path).unwrap());
 }
 
 #[test]
-fn migration_33_keeps_the_live_quest_and_the_deleted_copy() {
-    check_deleted_quest_copy(false);
-}
-
-#[test]
-fn migration_33_does_not_select_a_copy_with_a_reminder() {
-    check_deleted_quest_copy(true);
-}
-
-#[test]
-fn recovery_stops_only_old_alarms_once() {
-    use crate::services::notification::stop_recovered_alarms_with;
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("fini.db");
-    let pool = super::DbPool::open_for_test(&path);
-    pool.connection().batch_execute(
-        "INSERT INTO reminders (id, quest_id, type, mm_offset, scheduled_notification_id)
-          VALUES ('live', 'other', 'relative', 10, '123');
-         INSERT INTO quest_recovery (quest_id, data) VALUES ('duplicate',
-          '{\"reminders\":[{\"id\":\"old\",\"quest_id\":\"duplicate\",\"kind\":\"relative\",\"mm_offset\":10,\"due_at_utc\":null,\"created_at\":\"2026-01-01\",\"scheduled_notification_id\":\"123\"}]}');",
-    ).unwrap();
-    let mut requested = Vec::new();
-    let error = stop_recovered_alarms_with(&pool, |ids| {
-        requested.push(ids);
-        Err("Alarm service did not stop the alarm.".into())
-    })
-    .unwrap_err();
-    assert_eq!(error, "Alarm service did not stop the alarm.");
-    drop(pool);
-    let pool = super::DbPool::open_for_test(&path);
-    stop_recovered_alarms_with(&pool, |ids| {
-        requested.push(ids);
-        Ok(())
-    })
-    .unwrap();
-    stop_recovered_alarms_with(&pool, |_| {
-        panic!("Fini must not stop the same alarm again.")
-    })
-    .unwrap();
-    assert_eq!(requested.len(), 2);
-    assert_eq!(requested[0], requested[1]);
-    assert_eq!(requested[0].len(), 1);
-    assert!(!requested[0].contains(&123));
-}
-
-fn check_deleted_quest_copy(with_reminder: bool) {
+fn migration_33_does_not_replace_two_copies_with_one_quest() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fini.db");
     let mut conn = open_prior_db(&path, "00000000000031");
     conn.batch_execute(
-        "INSERT INTO quests (id, space_id, title) VALUES ('quest', '1', 'Live quest');",
+        "INSERT INTO quests (id, space_id, title) VALUES ('quest', '1', 'First title');",
     )
     .unwrap();
     conn.run_pending_migrations(super::Migrations::new(&path).through_space_docs())
         .unwrap();
-    conn.batch_execute(
-        "INSERT INTO focus_history (id, quest_id, space_id, trigger)
-            VALUES ('history', 'quest', '2', 'manual');",
-    )
-    .unwrap();
-    if with_reminder {
-        conn.batch_execute(
-            "INSERT INTO reminders (id, quest_id, type, mm_offset)
-                VALUES ('reminder', 'quest', 'relative', 10);",
-        )
-        .unwrap();
-    }
     drop(conn);
     let first = dir.path().join("spaces/1/snapshot.bin");
     let second = dir.path().join("spaces/2/snapshot.bin");
-    let first_bytes = std::fs::read(first).unwrap();
+    let first_bytes = std::fs::read(&first).unwrap();
     let doc = loro::LoroDoc::new();
     doc.import(&first_bytes).unwrap();
     doc.get_map("meta").insert("name", "Family").unwrap();
-    let copy = doc.get_map("quests").ensure_mergeable_map("quest").unwrap();
-    copy.insert("title", "Deleted quest").unwrap();
-    copy.insert("deleted_at", "2026-01-01T00:00:00Z").unwrap();
-    let second_bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
-    std::fs::write(second, &second_bytes).unwrap();
-    let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
-    if with_reminder {
-        conn.batch_execute("INSERT INTO notification_snoozes VALUES ('reminder', '2027-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
-            CREATE TRIGGER stop_reminder_delete BEFORE DELETE ON reminders BEGIN SELECT RAISE(ABORT, 'Stop reminder delete'); END;").unwrap();
-        drop(conn);
-        let error = try_open_db_at_path(&path)
-            .err()
-            .expect("Stop the migration before commit.");
-        assert!(error.contains("Stop reminder delete"), "{error}");
-        let record_path = dir.path().join(".fini-migration-33.json");
-        let record_bytes = std::fs::read(&record_path).unwrap();
-        let stage: serde_json::Value = serde_json::from_slice(&record_bytes).unwrap();
-        let source = dir
-            .path()
-            .join(stage["folder"].as_str().unwrap())
-            .join("old-spaces");
-        assert_eq!(
-            std::fs::read(source.join("1/snapshot.bin")).unwrap(),
-            first_bytes
-        );
-        assert_eq!(
-            std::fs::read(source.join("2/snapshot.bin")).unwrap(),
-            second_bytes
-        );
-        let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
-        assert_eq!(
-            conn.applied_migrations()
-                .unwrap()
-                .into_iter()
-                .max()
-                .unwrap()
-                .to_string(),
-            "00000000000032"
-        );
-        assert!(!SchemaObject::list(&mut conn)
-            .iter()
-            .any(|row| row.name == "quest_recovery"));
-        assert_eq!(
-            crate::schema::reminders::table
-                .count()
-                .get_result::<i64>(&mut conn)
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            crate::schema::notification_snoozes::table
-                .count()
-                .get_result::<i64>(&mut conn)
-                .unwrap(),
-            1
-        );
-        conn.batch_execute("DROP TRIGGER stop_reminder_delete;")
-            .unwrap();
-        drop(conn);
-        let pool = super::DbPool::open_for_test(&path);
-        let rows = pool.list_quest_recovery().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["copies"].as_array().unwrap().len(), 2);
-        assert_eq!(rows[0]["reminders"][0]["id"], "reminder");
-        assert_eq!(rows[0]["reminders"][0]["quest_id"], "quest");
-        assert_eq!(rows[0]["snoozes"][0]["reminder_id"], "reminder");
-        assert_eq!(rows[0]["focus_history"][0]["space_id"], "2");
-        let mut conn = pool.connection();
-        assert_eq!(
-            crate::schema::quest_spaces::table
-                .count()
-                .get_result::<i64>(&mut conn)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            crate::schema::reminders::table
-                .count()
-                .get_result::<i64>(&mut conn)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            crate::schema::notification_snoozes::table
-                .count()
-                .get_result::<i64>(&mut conn)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            crate::schema::focus_history::table
-                .count()
-                .get_result::<i64>(&mut conn)
-                .unwrap(),
-            1
-        );
-        assert!(!record_path.exists());
-        drop(conn);
-        drop(pool);
-        // Check the durable outcome if startup stops before removing its record.
-        std::fs::write(&record_path, record_bytes).unwrap();
-        assert_eq!(
-            super::DbPool::open_for_test(&path)
-                .list_quest_recovery()
-                .unwrap(),
-            rows
-        );
-        assert!(!record_path.exists());
-        return;
-    }
-    let import = super::space_docs_import::QuestDocsImport::new(&path);
-    let record = conn
-        .write_transaction(|conn| import.write_record(conn))
-        .unwrap();
-    drop(conn);
-    let folder = dir.path().join(record.folder);
-    let spaces = dir.path().join("spaces");
-    let old = folder.join("old-spaces");
-    std::fs::rename(&spaces, &old).unwrap();
-    let record_path = dir.path().join(".fini-migration-33.json");
-    let record_bytes = std::fs::read(&record_path).unwrap();
-    let copies_path = folder.join("quest-copies.json");
-    let copies = std::fs::read(&copies_path).unwrap();
-    std::fs::write(&copies_path, b"[]").unwrap();
-    let error = try_open_db_at_path(&path).err().unwrap();
-    assert!(
-        error.contains("The record of deleted quest copies changed"),
-        "{error}"
-    );
-    assert!(!spaces.exists());
-    assert!(!dir.path().join("quests").exists());
-    assert_eq!(std::fs::read(&copies_path).unwrap(), b"[]");
-    std::fs::remove_file(&copies_path).unwrap();
-    let old_first = old.join("1/snapshot.bin");
-    std::fs::write(&old_first, b"changed").unwrap();
-    let error = try_open_db_at_path(&path).err().unwrap();
-    assert!(error.contains("The migration files changed"), "{error}");
-    assert!(!copies_path.exists());
-    assert_eq!(std::fs::read(&record_path).unwrap(), record_bytes);
-    std::fs::write(&old_first, &first_bytes).unwrap();
-    let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
-    conn.batch_execute(
-        "INSERT INTO reminders (id, quest_id, type, mm_offset)
-            VALUES ('later-reminder', 'quest', 'relative', 10);",
-    )
-    .unwrap();
-    let error = try_open_db_at_path(&path).err().unwrap();
-    assert!(
-        error.contains("quests or reminders in the migration changed"),
-        "{error}"
-    );
-    assert!(!copies_path.exists());
-    assert_eq!(std::fs::read(&record_path).unwrap(), record_bytes);
-    conn.batch_execute("DELETE FROM reminders WHERE id = 'later-reminder';")
-        .unwrap();
-    drop(conn);
-    for attempt in 0..3 {
-        if attempt == 1 {
-            // The committed database may reopen before removal of its migration record.
-            assert_eq!(std::fs::read(&copies_path).unwrap(), copies);
-            std::fs::write(&record_path, &record_bytes).unwrap();
-            std::fs::remove_file(&copies_path).unwrap();
-        }
-        let mut conn = try_open_db_at_path(&path).unwrap();
-        let placement = crate::schema::quest_spaces::table
-            .select(crate::schema::quest_spaces::space_id)
-            .load::<String>(&mut conn)
-            .unwrap();
-        assert_eq!(placement, ["1"]);
-        assert_eq!(
-            crate::schema::focus_history::table
-                .select(crate::schema::focus_history::space_id)
-                .load::<String>(&mut conn)
-                .unwrap(),
-            ["2"]
-        );
-    }
-    let archives: Vec<_> = std::fs::read_dir(dir.path())
+    doc.get_map("quests")
+        .ensure_mergeable_map("quest")
         .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.join("old-spaces").is_dir())
-        .collect();
-    let [folder] = archives.as_slice() else {
-        panic!("Expected one folder with the source files.");
-    };
-    assert_eq!(
-        std::fs::read(folder.join("old-spaces/1/snapshot.bin")).unwrap(),
-        first_bytes
+        .insert("title", "Second title")
+        .unwrap();
+    let second_bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
+    std::fs::write(&second, &second_bytes).unwrap();
+    let error = try_open_db_at_path(&path).err().unwrap();
+    assert!(
+        error.contains("More than one space contains quest quest"),
+        "{error}"
     );
-    assert_eq!(
-        std::fs::read(folder.join("old-spaces/2/snapshot.bin")).unwrap(),
-        second_bytes
-    );
-    assert_eq!(std::fs::read(&copies_path).unwrap(), copies);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&copies).unwrap(),
-        serde_json::json!([
-            {"quest_id": "quest", "live_space_id": "1", "deleted_space_ids": ["2"]}
-        ])
-    );
-    assert!(!record_path.exists());
+    assert_eq!(std::fs::read(first).unwrap(), first_bytes);
+    assert_eq!(std::fs::read(second).unwrap(), second_bytes);
+    assert!(!dir.path().join("quests").exists());
+    assert!(!dir.path().join(".fini-migration-33.json").exists());
 }
 
 #[cfg(feature = "cli-plane")]

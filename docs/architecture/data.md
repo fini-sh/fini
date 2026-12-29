@@ -213,6 +213,8 @@ device read; it is not part of the shared document.
 
 The backup carries selected space membership and order, reminders, Focus history
 and snoozes. Local rows must refer to quests and reminders in the archive.
+Focus history also keeps its space ID. Export includes a Focus history row
+only if its space is selected.
 Operating-system notification ids are not portable. Settings, device identity,
 pairs, channels and sync mappings stay outside the backup. Imported device data
 remains local; SpaceSync does not share it.
@@ -223,6 +225,8 @@ counts, not UI list counts. A version 6 archive cannot repeat a quest ID.
 
 Import also accepts formats 3, 4, and 5 through the earlier readers. It does
 not run live database migrations on an archive. Other versions are rejected.
+If an older archive has the same quest ID in two spaces, import uses the
+[quest document conversion rule](#cutover). It does not change the archive.
 Validation rejects unsafe or duplicate ZIP entries, missing or undeclared
 files, invalid snapshots, and incorrect counts or references. Inspection uses
 isolated documents and does not open the live database.
@@ -277,34 +281,11 @@ backups use their own reader. A downgrade after cutover is not supported.
 The quest document conversion separates quest content from each old space
 document and keeps the old files. It keeps quest IDs, current values,
 occurrence keys, and device references. It does not copy native edit history.
-If one copy is live and all other copies are deleted, import the live copy
-only if its occurrence data includes all occurrence data from the deleted
-copies with the same values. A move record to or from that quest ID prevents
-this selection. A reminder with that quest ID also prevents selection because
-its row does not identify a space.
-
-`quest-copies.json` lists the spaces of the copies next to the unchanged
-`old-spaces` source files in the migration folder. On retry with the migration
-record still present, Fini can write a missing copy report if it can verify its
-exact contents from the old files. Fini does not replace a changed report.
-The deleted copies are not in the new quest list or its backups. Focus history
-keeps its saved space. Focus selection, reminder delivery checks and new
-backups use that history only for the same quest in the same space.
-
-If Fini cannot select one live copy, it starts with the other quests and
-shows the saved copies under **Quest recovery**. The copies are read-only.
-Fini keeps the original quest and space IDs, all occurrence values and move
-records, and the original source files. A move that refers to a recovered
-quest stays in recovery too. Fini keeps each reminder and snooze in recovery
-without selecting a quest copy for it. Fini does not schedule these reminders.
-Focus history keeps its original quest and space references.
-
-Recovery is local to this device. A recovered quest cannot have a live
-placement. Sync does not send or accept its records. Normal backup exports
-do not contain recovery data. A backup cannot restore a recovered ID or a
-move to that ID over local recovery. On desktop, `fini quest recovery --json`
-reads the same saved copies after Fini has completed startup. The conversion
-uses the existing [migration history](../db.md#migration-33).
+If old spaces contain the same quest ID, use its only live copy when the
+other copies are deleted and all occurrence marks agree. A quest move record
+for that ID prevents selection. If the rule cannot select one copy, stop before
+changing source data. The conversion uses the existing [migration
+history](../db.md#migration-33).
 
 Interrupted installation or migration requires a durable ownership record for
 that database and migration. New installations retain the original space seed

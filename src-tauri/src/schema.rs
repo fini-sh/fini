@@ -185,14 +185,6 @@ diesel::table! {
 }
 
 diesel::table! {
-    quest_recovery (quest_id) {
-        quest_id -> Text,
-        data -> Text,
-        alarms_stopped -> Bool,
-    }
-}
-
-diesel::table! {
     quest_spaces (quest_id) {
         quest_id -> Text,
         space_id -> Text,

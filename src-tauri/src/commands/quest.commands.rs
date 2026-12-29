@@ -570,28 +570,6 @@ mod tests {
     }
 
     #[test]
-    fn focus_uses_history_in_the_quest_space() {
-        let f = Fixture::new();
-        let low = f.create_quest("focus-low", 1, "2026-03-01T10:00:00Z", None, None);
-        let high = f.create_quest("focus-high", 3, "2026-03-02T10:00:00Z", None, None);
-        let other_space = if low.space_id == "1" { "2" } else { "1" };
-        let now = "2026-04-01T00:00:00Z".parse().unwrap();
-        f.quests
-            .record_focus_history(&low.id, other_space, "manual", Some("2026-03-03T12:00:00Z"))
-            .unwrap();
-        assert_eq!(f.quests.focus(now).unwrap().unwrap().id, high.id);
-        f.quests
-            .record_focus_history(
-                &low.id,
-                &low.space_id,
-                "manual",
-                Some("2026-03-03T12:00:00Z"),
-            )
-            .unwrap();
-        assert_eq!(f.quests.focus(now).unwrap().unwrap().id, low.id);
-    }
-
-    #[test]
     fn manual_set_focus_overrides_fallback_selection() {
         let f = Fixture::new();
         let low = f.create_quest("manual-main-low", 1, "2026-03-01T10:00:00Z", None, None);

@@ -144,11 +144,9 @@ the quest number, move permission, and optional native snapshot bytes. The
 `spaces` table also gains a nullable `native_snapshot` column.
 
 When version 33 is pending, startup writes and checks the converted files.
-The schema, initial placements, local `quest_recovery` rows, removal of the
-saved reminders from active scheduling, and migration stamp commit in the
-same SQLite transaction. Recovered IDs cannot enter `quest_spaces`. Migrated
-quests cannot move. A null snapshot uses the native files. See
-[Cutover](architecture/data.md#cutover) for file recovery.
+The schema, initial placements, and migration stamp commit in the same SQLite
+transaction. Migrated quests cannot move. A null snapshot uses the native
+files. See [Cutover](architecture/data.md#cutover) for file recovery.
 
 An earlier draft with a different schema or saved move requests is refused.
 There is no additional migration, move queue, or new-move replay at startup.
