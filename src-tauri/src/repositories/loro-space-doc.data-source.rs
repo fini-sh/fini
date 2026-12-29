@@ -460,8 +460,7 @@ impl LoroSpaceDocDataSource {
             return self.quests.write(quest, Some(db));
         }
         let key = Self::quest_device_key(&quest.id);
-        if db.quest_copy(&quest.id)?.is_some()
-            || db.quest_is_removed(&quest.id, space)?
+        if db.quest_is_removed(&quest.id, space)?
             || db.find_setting(&key)?.is_some()
             || db
                 .find_setting(&Self::quest_device_number_key(&quest.id))?
@@ -757,16 +756,6 @@ impl LoroSpaceDocDataSource {
         Self::read_quest_numbers(&self.read_space_doc(space)?)
     }
 
-    pub(crate) fn write_quest_copy(&self, space: &str, id: &str) -> Result<(), String> {
-        let number = uuid::Uuid::new_v4().to_string();
-        self.source(space)?.update_doc(space, |doc| {
-            doc.get_map("quests")
-                .insert(id, number.as_str())
-                .map_err(|error| error.to_string())?;
-            Ok(())
-        })
-    }
-
     pub(super) fn read_full_doc(bytes: &[u8]) -> Result<LoroDoc, String> {
         let doc = LoroDoc::new();
         doc.import(bytes).map_err(|e| e.to_string())?;
@@ -846,7 +835,6 @@ impl LoroSpaceDocDataSource {
         let mut quests = Vec::new();
         for (id, _, number, _) in db.quest_spaces(Some(space))? {
             let vector = self.quests.version_vector(&id, Some(db))?;
-            let (id, number) = Self::peer_quest_id(db, space, id, number)?;
             quests.push((id, number, vector));
         }
         quests.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -879,43 +867,9 @@ impl LoroSpaceDocDataSource {
         let mut quests = Vec::new();
         for (id, _, number, _) in db.quest_spaces(Some(space))? {
             let native = self.quests.export_snapshot(&id, Some(db))?;
-            let (id, number) = Self::peer_quest_id(db, space, id, number)?;
             quests.push((id, number, native));
         }
-        quests.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Self::write_peer_data(space, data, quests, db)
-    }
-
-    fn peer_quest_id(
-        db: &mut dyn DbSession,
-        space: &str,
-        id: String,
-        number: String,
-    ) -> Result<(String, String), String> {
-        let Some(copy) = db.quest_copy(&id)? else {
-            return Ok((id, number));
-        };
-        if space != copy.space_id || number != Self::migration_quest_number(space, &id) {
-            return Err("The quest copy space or number does not agree.".into());
-        }
-        let number = Self::migration_quest_number(space, &copy.quest_id);
-        Ok((copy.quest_id, number))
-    }
-
-    fn local_quest_id(
-        db: &mut dyn DbSession,
-        space: &str,
-        id: String,
-        number: String,
-    ) -> Result<Option<(String, String)>, String> {
-        if let Some(local) = db.quest_copy_id(space, &id)? {
-            if number != Self::migration_quest_number(space, &id) {
-                return Ok(None);
-            }
-            let number = Self::migration_quest_number(space, &local);
-            return Ok(Some((local, number)));
-        }
-        Ok(db.quest_copy(&id)?.is_none().then_some((id, number)))
     }
 
     fn write_peer_data<T: serde::Serialize>(
@@ -924,18 +878,12 @@ impl LoroSpaceDocDataSource {
         quests: Vec<T>,
         db: &mut dyn DbSession,
     ) -> Result<Vec<u8>, String> {
-        let mut removals = db
-            .list_quest_removals(space)?
-            .into_iter()
-            .map(|(id, number)| Self::peer_quest_id(db, space, id, number))
-            .collect::<Result<Vec<_>, _>>()?;
-        removals.sort_unstable();
         serde_json::to_vec(&PeerData(
             Self::PEER_VERSION,
             space.into(),
             data,
             quests,
-            removals,
+            db.list_quest_removals(space)?,
         ))
         .map_err(|error| error.to_string())
     }
@@ -1001,35 +949,13 @@ impl LoroSpaceDocDataSource {
                 .map(|(id, space, number, _)| (id, (space, number)))
                 .collect();
             let mut current_quests = Vec::new();
-            let mut skipped_copy = false;
-            for (peer_id, number, native) in quests {
-                let Some((id, number)) = Self::local_quest_id(db, space, peer_id.clone(), number)?
-                else {
-                    return Ok(Err("The peer quest space or number does not agree.".into()));
-                };
+            for (id, number, native) in quests {
                 if db.quest_is_removed(&id, space)? {
                     continue;
-                }
-                if id != peer_id {
-                    let doc = Self::read_full_doc(&native)?;
-                    let (quest, _) =
-                        super::LoroQuestDocDataSource::read_contents(&doc, &peer_id, space)?;
-                    if quest.moved_to.is_some() {
-                        return Ok(Err("The peer cannot move this quest copy.".into()));
-                    }
                 }
                 let owner = db.find_setting(&Self::quest_device_key(&id))?;
                 let first_share = db.find_setting(&Self::quest_device_number_key(&id))?;
                 if let Some((placed_space, placed_number)) = placements.get(&id) {
-                    if placed_space != space
-                        && peer.is_some()
-                        && id == peer_id
-                        && number == Self::migration_quest_number(space, &id)
-                    {
-                        // Leave the quest in its space. Other quests in this update can still change.
-                        skipped_copy = true;
-                        continue;
-                    }
                     let peer_number = Self::quest_device_number(space, &number)?;
                     if placed_space != space
                         || placed_number != &number
@@ -1046,7 +972,7 @@ impl LoroSpaceDocDataSource {
                             Self::read_full_doc(&self.quests.export_snapshot(&id, Some(db))?)?;
                         doc.import(&native).map_err(|error| error.to_string())?;
                         let (after, _) =
-                            super::LoroQuestDocDataSource::read_contents(&doc, &peer_id, space)?;
+                            super::LoroQuestDocDataSource::read_contents(&doc, &id, space)?;
                         if before.moved_to != after.moved_to {
                             return Ok(Err("The peer cannot restore a moved quest.".into()));
                         }
@@ -1062,17 +988,7 @@ impl LoroSpaceDocDataSource {
                 }
                 current_quests.push((id, number, native));
             }
-            if skipped_copy && current_quests.is_empty() {
-                return Ok(Err("The peer quest space or number does not agree.".into()));
-            }
-            let mut local_removals = Vec::new();
             for (id, number) in removals {
-                let Some(removal) = Self::local_quest_id(db, space, id, number)? else {
-                    return Ok(Err("The peer quest space or number does not agree.".into()));
-                };
-                local_removals.push(removal);
-            }
-            for (id, number) in local_removals {
                 // A removal cannot set the first share. If content arrives later,
                 // its quest number can be recorded. The next comparison with a
                 // peer that has the removal mark sends the removal again.
@@ -2277,14 +2193,8 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
         let doc = self.read_space_snapshot(space_id, db)?;
         let space = Self::read_cache(&doc, space_id)?;
         let mut snapshots = BTreeMap::new();
-        for (id, _, number, _) in db.quest_spaces(Some(space_id))? {
+        for (id, _, _, _) in db.quest_spaces(Some(space_id))? {
             let bytes = self.quests.export_snapshot(&id, Some(db))?;
-            let (native, _) = Self::peer_quest_id(db, space_id, id.clone(), number)?;
-            let bytes = if id == native {
-                bytes
-            } else {
-                super::LoroQuestDocDataSource::backup_copy(&bytes, &id, &native)?
-            };
             snapshots.insert(id, bytes);
         }
         serde_json::to_vec(&(space, snapshots.into_iter().collect::<Vec<_>>()))

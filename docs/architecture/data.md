@@ -247,9 +247,10 @@ keeps moved-away records and rejects restoration of a moved source ID.
 
 Import writes values as new document edits through repositories, so imported
 changes can sync. It does not replace live documents with archived snapshots.
-New spaces and document edits become durable before one final SQLite transaction
-for accepted reminders, Focus history and snoozes. There is no archive-wide
-transaction or rollback; a later failure can leave earlier durable writes.
+New spaces, document edits, reminders, Focus history and snoozes become durable
+in one SQLite transaction. A failed transaction leaves them unchanged.
+A quest kept in a different space does not receive occurrence marks from the
+archive.
 
 Device rows follow accepted quest ids and mapped space ids. Local notification
 ids stay local. Import results count choices, not raw archive records: all
@@ -282,10 +283,11 @@ The quest document conversion separates quest content from each old space
 document and keeps the old files. It keeps quest IDs, current values,
 occurrence keys, and device references. It does not copy native edit history.
 If old spaces contain the same quest ID, use its only live copy when the
-other copies are deleted and all occurrence marks agree. A quest move record
-for that ID prevents selection. If the rule cannot select one copy, stop before
-changing source data. The conversion uses the existing [migration
-history](../db.md#migration-33).
+other copies have a valid deletion time and their quest values and occurrence
+marks agree. A quest move record for that ID prevents selection. Two live
+records do not identify one current space, even when their values agree. If
+the rule cannot select one copy, stop before changing source data. The
+conversion uses the existing [migration history](../db.md#migration-33).
 
 Interrupted installation or migration requires a durable ownership record for
 that database and migration. New installations retain the original space seed

@@ -1330,6 +1330,8 @@ fn migration_33_keeps_one_live_quest_with_matching_occurrences() {
         .unwrap();
     let second_bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
     let unsafe_copies = [
+        ("quests", "quest", "title", "A different quest edit"),
+        ("quests", "quest", "deleted_at", "Not a date"),
         ("occurrences", "quest/2025-01-03", "title", "A change"),
         ("quests", "quest", "moved_to", "another-quest"),
     ];
@@ -1385,15 +1387,12 @@ fn migration_33_keeps_one_live_quest_with_matching_occurrences() {
 }
 
 #[test]
-fn migration_33_keeps_source_files_if_a_reminder_has_two_quests() {
+fn migration_33_does_not_replace_two_copies_with_one_quest() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fini.db");
     let mut conn = open_prior_db(&path, "00000000000031");
     conn.batch_execute(
-        "INSERT INTO quests (id, space_id, title) VALUES ('quest', '1', 'First title');
-         INSERT INTO reminders (id, quest_id, type, mm_offset) VALUES ('reminder', 'quest', 'relative', 10);
-         INSERT INTO notification_snoozes (reminder_id, fire_at_utc, created_at)
-            VALUES ('reminder', '2025-01-01T12:00:00Z', '2025-01-01T11:00:00Z');",
+        "INSERT INTO quests (id, space_id, title) VALUES ('quest', '1', 'First title');",
     )
     .unwrap();
     conn.run_pending_migrations(super::Migrations::new(&path).through_space_docs())
@@ -1421,215 +1420,6 @@ fn migration_33_keeps_source_files_if_a_reminder_has_two_quests() {
     assert_eq!(std::fs::read(second).unwrap(), second_bytes);
     assert!(!dir.path().join("quests").exists());
     assert!(!dir.path().join(".fini-migration-33.json").exists());
-    let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
-    assert_eq!(
-        crate::schema::reminders::table
-            .select(crate::schema::reminders::quest_id)
-            .first::<String>(&mut conn)
-            .unwrap(),
-        "quest"
-    );
-    assert_eq!(
-        crate::schema::notification_snoozes::table
-            .select(crate::schema::notification_snoozes::reminder_id)
-            .first::<String>(&mut conn)
-            .unwrap(),
-        "reminder"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn legacy_quest_copies_keep_local_ids_and_share_in_one_space() {
-    use crate::models::ChannelKind;
-    use crate::repositories::space_doc_data_source::SpacePeer;
-    use crate::repositories::{DbDataSource, DieselDbDataSource, QuestRepository};
-    use crate::services::db::DbPool;
-    use serde_json::{json, Value};
-    use std::sync::Arc;
-
-    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let paths = dirs.each_ref().map(|dir| dir.path().join("fini.db"));
-    for (path, space, title) in [(&paths[0], "1", "Private"), (&paths[1], "2", "Shared")] {
-        let mut conn = open_prior_db(path, "00000000000031");
-        conn.batch_execute(
-            "INSERT INTO paired_devices (peer_device_id, display_name, paired_at, endpoint_id)
-                VALUES ('peer', 'Peer', '2025-01-01T00:00:00Z', 'peer-key');
-             INSERT INTO pair_space_mappings (peer_device_id, space_id, enabled_at)
-                VALUES ('peer', '2', '2025-01-01T00:00:00Z');
-             INSERT INTO channels (device_id, channel_kind, enabled, configured_at)
-                VALUES ('peer', 'network', 1, '2025-01-01T00:00:00Z');",
-        )
-        .unwrap();
-        diesel::sql_query("INSERT INTO quests (id, space_id, title) VALUES ('quest', ?, ?)")
-            .bind::<diesel::sql_types::Text, _>(space)
-            .bind::<diesel::sql_types::Text, _>(title)
-            .execute(&mut conn)
-            .unwrap();
-        conn.batch_execute(
-            "INSERT INTO quest_occurrences (quest_id, period_key, status)
-                VALUES ('quest', '2025-01-03', 'completed');",
-        )
-        .unwrap();
-        if space == "1" {
-            conn.batch_execute("INSERT INTO focus_history (id, quest_id, space_id, trigger) VALUES
-                ('focus-private', 'quest', '1', 'manual'), ('focus-shared', 'quest', '2', 'manual');").unwrap();
-        }
-        conn.run_pending_migrations(super::Migrations::new(path).through_space_docs())
-            .unwrap();
-    }
-    std::fs::copy(
-        dirs[1].path().join("spaces/2/snapshot.bin"),
-        dirs[0].path().join("spaces/2/snapshot.bin"),
-    )
-    .unwrap();
-    // The second profile already has the same placement and native ID as a version 33 profile.
-    drop(try_open_db_at_path(&paths[1]).unwrap());
-    let peer_quests = dirs[1].path().join("quests");
-    let before = SpaceDocsImport::create_record(&paths[1], &peer_quests, "unused").unwrap();
-    let open = |index: usize| {
-        drop(try_open_db_at_path(&paths[index]).unwrap());
-        let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(DbPool::open_for_test(
-            &paths[index],
-        )));
-        let docs = Arc::new(LoroSpaceDocDataSource::new(dirs[index].path()).unwrap());
-        docs.set_local_data(db.clone());
-        (db, docs)
-    };
-    let (a_db, a) = open(0);
-    let (b_db, b) = open(1);
-    SpaceDocsImport::compare_files(&peer_quests, &before).unwrap();
-    let space = "2";
-    let a_quest = a.list_quests(space).unwrap().pop().unwrap();
-    let mut b_quest = b.list_quests(space).unwrap().pop().unwrap();
-    assert_ne!(a_quest.id, "quest");
-    assert_eq!(a_quest.title, "Shared");
-    assert_eq!(b_quest.id, "quest");
-    assert_eq!(a.list_quests("1").unwrap()[0].title, "Private");
-    assert_eq!(a.list_occurrences(space).unwrap()[0].quest_id, a_quest.id);
-    assert_eq!(
-        open(0).1.list_quests(space).unwrap(),
-        std::slice::from_ref(&a_quest)
-    );
-    let focus = a_db.read(|db| db.list_focus_history()).unwrap();
-    assert_eq!(focus.len(), 2);
-    assert!(focus
-        .iter()
-        .any(|entry| entry.space_id == "1" && entry.quest_id == "quest"));
-    assert!(focus
-        .iter()
-        .any(|entry| entry.space_id == space && entry.quest_id == a_quest.id));
-    let backup = a_db.read(|db| a.export_backup_snapshot(space, db)).unwrap();
-    let (_, copies, marks) =
-        LoroSpaceDocDataSource::import_backup_snapshot(space, &backup).unwrap();
-    assert_eq!(copies, std::slice::from_ref(&a_quest));
-    assert_eq!(marks, a.list_occurrences(space).unwrap());
-
-    let peer = SpacePeer {
-        device_id: "peer",
-        key: "peer-key",
-        kind: ChannelKind::Network,
-        local_key: "local-key",
-    };
-    let private = a.version_vector("1").unwrap();
-    assert!(!a
-        .record_space_device(
-            "1",
-            &private,
-            peer.device_id,
-            peer.key,
-            peer.kind,
-            peer.local_key
-        )
-        .unwrap());
-    let mut mark = a.list_occurrences(space).unwrap().pop().unwrap();
-    mark.period_key = "2025-01-04".into();
-    a.write_occurrence(space, &mark).unwrap();
-    b_quest.title = "Peer edit".into();
-    b.update_quest(space, &b_quest).unwrap();
-    let wire = |data: &[u8]| serde_json::from_slice::<Value>(data).unwrap();
-    let exchange = |from: &LoroSpaceDocDataSource, to: &LoroSpaceDocDataSource| {
-        let (_, bytes) = from
-            .export_peer_updates(space, &to.version_vector(space).unwrap())
-            .unwrap();
-        let snapshot = wire(&bytes);
-        assert_eq!(snapshot[3].as_array().unwrap().len(), 1);
-        assert_eq!(snapshot[3][0][0], "quest");
-        assert_eq!(snapshot[3][0][1], "v32/2/quest");
-        assert_eq!(snapshot[4], json!([]));
-        let native: Vec<u8> = serde_json::from_value(snapshot[3][0][2].clone()).unwrap();
-        assert!(!native
-            .windows(b"Private".len())
-            .any(|window| window == b"Private"));
-        let other_peer = SpacePeer {
-            key: "other-key",
-            ..peer
-        };
-        let before = to.version_vector(space).unwrap();
-        assert!(to
-            .import_peer_updates(space, &bytes, &other_peer)
-            .unwrap()
-            .is_err());
-        assert_eq!(to.version_vector(space).unwrap(), before);
-        to.import_peer_updates(space, &bytes, &peer)
-            .unwrap()
-            .unwrap();
-    };
-    exchange(&a, &b);
-    exchange(&b, &a);
-    let vector = a.version_vector(space).unwrap();
-    assert_eq!(b.compare_peer_vector(space, &vector).unwrap(), Some(true));
-    assert_eq!(
-        a.get_quest(&a_quest.id).unwrap().unwrap().title,
-        "Peer edit"
-    );
-    assert!(b
-        .list_occurrences(space)
-        .unwrap()
-        .iter()
-        .any(|day| day.period_key == mark.period_key));
-    assert_eq!(a.version_vector("1").unwrap(), private);
-    for (db, docs) in [(&a_db, &a), (&b_db, &b)] {
-        assert!(docs
-            .record_space_device(
-                space,
-                &vector,
-                peer.device_id,
-                peer.key,
-                peer.kind,
-                peer.local_key
-            )
-            .unwrap());
-        assert!(!db
-            .read(|db| Ok(db.quest_spaces(Some(space))?[0].3))
-            .unwrap());
-    }
-
-    crate::services::space_sync_service::sync_quest_copies(dirs[0].path(), dirs[1].path(), space)
-        .await;
-    assert_eq!(a.version_vector("1").unwrap(), private);
-
-    let (_, stale) = a.export_peer_updates(space, &[]).unwrap();
-    b_quest = b.get_quest(&b_quest.id).unwrap().unwrap();
-    b_quest.deleted_at = Some("2000-01-01T00:00:00Z".into());
-    b.update_quest(space, &b_quest).unwrap();
-    assert_eq!(
-        QuestRepository::new(b.clone(), b_db).purge().unwrap(),
-        [b_quest.id]
-    );
-    let (_, bytes) = b.export_peer_updates(space, &vector).unwrap();
-    assert_eq!(wire(&bytes)[3], json!([]));
-    assert_eq!(wire(&bytes)[4], json!([["quest", "v32/2/quest"]]));
-    a.import_peer_updates(space, &bytes, &peer)
-        .unwrap()
-        .unwrap();
-    assert!(a.list_quests(space).unwrap().is_empty());
-    let (_, bytes) = open(0).1.export_peer_updates(space, &[]).unwrap();
-    assert_eq!(wire(&bytes)[4], json!([["quest", "v32/2/quest"]]));
-    a.import_peer_updates(space, &stale, &peer)
-        .unwrap()
-        .unwrap();
-    assert!(a.get_quest(&a_quest.id).unwrap().is_none());
-    assert_eq!(a.version_vector("1").unwrap(), private);
 }
 
 #[cfg(feature = "cli-plane")]

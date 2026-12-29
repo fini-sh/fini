@@ -878,26 +878,37 @@ impl Archive {
                 selected.push((*quest).clone());
                 continue;
             }
-            let error = || {
-                format!("More than one space contains quest {id}. Fini did not change the source files.")
+            let error = |reason| {
+                format!("More than one space contains quest {id}. {reason} Fini did not change the source files.")
             };
+            if move_targets.contains(id) || group.iter().any(|q| q.moved_to.is_some()) {
+                return Err(error("A quest move uses this ID."));
+            }
             let mut live = group.iter().copied().filter(|q| q.deleted_at.is_none());
-            let quest = live.next().ok_or_else(error)?;
-            if live.next().is_some()
-                || move_targets.contains(id)
-                || group.iter().any(|q| q.moved_to.is_some())
-            {
-                return Err(error());
+            let quest = live
+                .next()
+                .ok_or_else(|| error("No space has a live quest with this ID."))?;
+            if live.next().is_some() {
+                return Err(error("The data does not identify one current space."));
             }
             let marks = occurrences.get(&(id, &quest.space_id));
-            if group
-                .iter()
-                .any(|q| occurrences.get(&(id, &q.space_id)) != marks)
-            {
-                return Err(error());
+            for old in group.into_iter().filter(|old| old.deleted_at.is_some()) {
+                if old
+                    .deleted_at
+                    .as_deref()
+                    .and_then(crate::models::quest::parse_utc_timestamp)
+                    .is_none()
+                {
+                    return Err(error("The deletion time is not valid."));
+                }
+                // The old writer only set the deletion time when it retired a quest.
+                let mut previous = old.clone();
+                previous.space_id.clone_from(&quest.space_id);
+                previous.deleted_at = None;
+                if previous != *quest || occurrences.get(&(id, &old.space_id)) != marks {
+                    return Err(error("The quest values or occurrence marks do not agree."));
+                }
             }
-            // The old backup import kept deleted copies in their source spaces.
-            // Keep only the live placement. Do not use values from deleted copies.
             selected.push(quest.clone());
         }
         Ok(selected)
@@ -1458,7 +1469,7 @@ mod tests {
         let spaces = SpaceRepository::new(docs.clone(), db.clone());
         let quests = QuestRepository::new(docs, db);
 
-        for deleted in [false, true] {
+        for (deleted, different_title) in [(false, false), (true, true), (true, false)] {
             let mut snapshots = BTreeMap::new();
             for (id, name) in space_names {
                 let doc = LoroDoc::new();
@@ -1468,7 +1479,7 @@ mod tests {
                 let quest = doc.get_map("quests").ensure_mergeable_map("quest").unwrap();
                 let rank = Rank::from_legacy(0.0);
                 for (key, value) in [
-                    ("title", name),
+                    ("title", if different_title { name } else { "Family" }),
                     ("status", "active"),
                     ("energy", "medium"),
                     ("priority", "medium"),
@@ -1497,7 +1508,7 @@ mod tests {
             export_zip(&path, &manifest, &db_path, &snapshots).unwrap();
             let bytes = fs::read(&path).unwrap();
             let result = import_cli(&spaces, &quests, &path, true);
-            if deleted {
+            if deleted && !different_title {
                 let result = result.unwrap();
                 assert_eq!((result.quests, result.quest_occurrences), (1, 1));
                 let quest = quests.get("quest").unwrap();

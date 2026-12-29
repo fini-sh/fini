@@ -5,22 +5,6 @@ pub(super) const QUEST_DEVICE_NUMBER: &str = "quest.device-number.";
 const QUEST_SHARED: &str = "quest.shared.";
 const LOCAL_QUEST_REMOVED: &str = "1";
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct QuestCopy {
-    pub space_id: String,
-    pub quest_id: String,
-}
-
-impl QuestCopy {
-    pub fn key(local_id: &str) -> String {
-        format!("quest.copy.{local_id}")
-    }
-
-    pub fn space_key(space: &str, quest: &str) -> String {
-        format!("quest.copy-in.{space}/{quest}")
-    }
-}
-
 /// Device writes that must share one SQL transaction.
 pub enum LocalWrite {
     Space(Space),
@@ -95,42 +79,6 @@ pub trait DbSession {
 }
 
 impl dyn DbSession + '_ {
-    pub(super) fn quest_copy(&mut self, local_id: &str) -> Result<Option<QuestCopy>, String> {
-        let Some(value) = self.find_setting(&QuestCopy::key(local_id))? else {
-            return Ok(None);
-        };
-        let copy: QuestCopy = serde_json::from_str(&value).map_err(|error| error.to_string())?;
-        if local_id == copy.quest_id
-            || !super::LoroSpaceDocDataSource::is_id(&copy.space_id)
-            || !super::LoroSpaceDocDataSource::is_id(&copy.quest_id)
-            || self
-                .find_setting(&QuestCopy::space_key(&copy.space_id, &copy.quest_id))?
-                .as_deref()
-                != Some(local_id)
-        {
-            return Err("The quest copy IDs do not agree.".into());
-        }
-        Ok(Some(copy))
-    }
-
-    pub(super) fn quest_copy_id(
-        &mut self,
-        space: &str,
-        quest: &str,
-    ) -> Result<Option<String>, String> {
-        let Some(id) = self.find_setting(&QuestCopy::space_key(space, quest))? else {
-            return Ok(None);
-        };
-        if !super::LoroSpaceDocDataSource::is_id(&id)
-            || !self
-                .quest_copy(&id)?
-                .is_some_and(|copy| copy.space_id == space && copy.quest_id == quest)
-        {
-            return Err("The quest copy IDs do not agree.".into());
-        }
-        Ok(Some(id))
-    }
-
     pub(super) fn quest_is_shared(
         &mut self,
         id: &str,
