@@ -2281,3 +2281,6 @@ struct IncomingSpaceUpdates {
 #[cfg(test)]
 #[path = "space-sync/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(super) use tests::sync_quest_copies;

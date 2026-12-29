@@ -30,6 +30,50 @@ fn foreground_service_start_runs_again_only_after_a_failure() {
 
 type FirstUpdate<'a> = (&'a [u8], &'a [u8], &'a dyn Fn());
 
+pub(in crate::services) async fn sync_quest_copies(first: &Path, second: &Path, space: &str) {
+    let a = Fixture::open(first);
+    let b = Fixture::open(second);
+    for (local, remote) in [(&a, &b), (&b, &a)] {
+        let identity = &remote.service.identity;
+        let peer = local.peer(&identity.device_id, &identity.endpoint_id);
+        local.pin(&peer);
+        local
+            .service
+            .mappings
+            .start(peer.device_id, &[space.into()])
+            .unwrap();
+    }
+    let mut mark = a
+        .service
+        .docs
+        .list_occurrences(space)
+        .unwrap()
+        .pop()
+        .unwrap();
+    mark.period_key = "2025-01-05".into();
+    a.service.docs.write_occurrence(space, &mark).unwrap();
+    let mut quest = b.service.docs.list_quests(space).unwrap().pop().unwrap();
+    quest.title = "Another edit".into();
+    b.service.docs.update_quest(space, &quest).unwrap();
+    let settled = a
+        .in_session(&b, None, async {
+            a.compare_until(&b, || {
+                a.service.docs.list_quests(space).unwrap()[0].title == quest.title
+                    && b.service
+                        .docs
+                        .list_occurrences(space)
+                        .unwrap()
+                        .iter()
+                        .any(|day| day.period_key == mark.period_key)
+                    && a.service.docs.version_vector(space).unwrap()
+                        == b.service.docs.version_vector(space).unwrap()
+            })
+            .await;
+        })
+        .await;
+    assert!(settled, "The peers did not agree.");
+}
+
 struct Fixture {
     service: Arc<SpaceSyncService>,
     app_dir: PathBuf,
@@ -1011,6 +1055,131 @@ fn update_frame(bytes: &[u8]) -> PeerFrame {
         update_id: Uuid::new_v4().to_string(),
         offset: 0,
         total_len: bytes.len(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_share_a_quest_with_a_legacy_copy_in_the_same_update() {
+    use crate::services::db::{try_open_db_at_path, Migrations};
+    use diesel::{sql_types::Text, Connection, RunQueryDsl, SqliteConnection};
+    use diesel_migrations::MigrationHarness;
+
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    for (dir, space, title) in [
+        (&dirs[0], "2", "Current quest in a private space"),
+        (&dirs[1], "1", "Old quest in the shared space"),
+    ] {
+        let path = dir.path().join("fini.db");
+        let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+        let migrations = conn.pending_migrations(Migrations::new(&path)).unwrap();
+        let index = migrations
+            .iter()
+            .position(|migration| migration.name().version().to_string() == "00000000000032")
+            .unwrap();
+        conn.run_migrations(&migrations[..index]).unwrap();
+        diesel::sql_query("INSERT INTO quests (id, space_id, title) VALUES ('old-quest', ?, ?)")
+            .bind::<Text, _>(space)
+            .bind::<Text, _>(title)
+            .execute(&mut conn)
+            .unwrap();
+        conn.run_migration(&*migrations[index]).unwrap();
+    }
+    let copy = loro::LoroDoc::new();
+    copy.import(&std::fs::read(dirs[1].path().join("spaces/1/snapshot.bin")).unwrap())
+        .unwrap();
+    copy.get_map("quests")
+        .ensure_mergeable_map("old-quest")
+        .unwrap()
+        .insert("deleted_at", "2025-01-04T00:00:00Z")
+        .unwrap();
+    std::fs::write(
+        dirs[0].path().join("spaces/1/snapshot.bin"),
+        copy.export(loro::ExportMode::Snapshot).unwrap(),
+    )
+    .unwrap();
+    for dir in &dirs {
+        let mut conn = try_open_db_at_path(&dir.path().join("fini.db")).unwrap();
+        assert_eq!(
+            conn.applied_migrations()
+                .unwrap()
+                .iter()
+                .max()
+                .unwrap()
+                .to_string(),
+            "00000000000033"
+        );
+    }
+
+    let [a, b] = dirs.each_ref().map(|dir| Fixture::open(dir.path()));
+    let current = a.service.quests.get("old-quest").unwrap();
+    let old = b.service.quests.get("old-quest").unwrap();
+    assert_eq!(current.space_id, "2");
+    assert_eq!(old.space_id, "1");
+    assert!(a.service.docs.list_quests("1").unwrap().is_empty());
+    for (fixture, other) in [(&a, &b), (&b, &a)] {
+        let peer = fixture.peer(
+            &other.service.identity.device_id,
+            &other.service.identity.endpoint_id,
+        );
+        fixture.pin(&peer);
+        fixture
+            .service
+            .mappings
+            .start(peer.device_id, &["1".into()])
+            .unwrap();
+    }
+    let private = a.service.docs.version_vector("2").unwrap();
+    let mut quest = new_quest("shared-quest");
+    quest.title = "First edit".into();
+    b.service.docs.create_quest("1", &quest).unwrap();
+    let (vector, bytes) = b.service.docs.export_peer_updates("1", &[]).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let quests = data[3].as_array().unwrap();
+    assert_eq!(quests.len(), 2);
+    assert!(quests.iter().any(|quest| quest[1] == "v32/1/old-quest"));
+
+    let settled = a
+        .in_session(&b, Some((&vector, &bytes, &|| {})), async {
+            a.compare_until(&b, || {
+                a.service.quests.get(&quest.id).ok() == Some(quest.clone())
+            })
+            .await;
+        })
+        .await;
+    assert!(
+        settled,
+        "The shared quest did not arrive with the legacy copy."
+    );
+
+    quest.title = "Second edit".into();
+    a.service.docs.update_quest("1", &quest).unwrap();
+    let (vector, bytes) = a.service.docs.export_peer_updates("1", &[]).unwrap();
+    assert!(
+        b.in_session(&a, Some((&vector, &bytes, &|| {})), async {
+            a.compare_until(&b, || {
+                b.service.quests.get(&quest.id).ok() == Some(quest.clone())
+            })
+            .await;
+        })
+        .await
+    );
+
+    assert_eq!(a.service.docs.list_quests("1").unwrap(), [quest]);
+    assert_eq!(a.service.quests.get(&current.id).unwrap(), current);
+    assert_eq!(b.service.quests.get(&old.id).unwrap(), old);
+    assert_eq!(a.service.docs.version_vector("2").unwrap(), private);
+    for fixture in [&a, &b] {
+        let db = fixture.service.spaces.local_data();
+        assert!(db
+            .read(|db| db.find_setting("quest.removed.old-quest"))
+            .unwrap()
+            .is_none());
+        for space in ["1", "2"] {
+            assert!(db
+                .read(|db| db.list_quest_removals(space))
+                .unwrap()
+                .is_empty());
+        }
     }
 }
 

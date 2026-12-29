@@ -47,6 +47,26 @@ impl LoroQuestDocDataSource {
     }
 
     fn open(&self, id: &str, db: Option<&mut dyn DbSession>) -> Result<Option<LoroDoc>, String> {
+        let mut db = db;
+        let native = Self::native_id(id, &mut db)?;
+        self.open_with_id(id, &native, db)
+    }
+
+    fn native_id(id: &str, db: &mut Option<&mut dyn DbSession>) -> Result<String, String> {
+        Ok(match db {
+            Some(db) => db
+                .quest_copy(id)?
+                .map_or_else(|| id.into(), |copy| copy.quest_id),
+            None => id.into(),
+        })
+    }
+
+    fn open_with_id(
+        &self,
+        id: &str,
+        native: &str,
+        db: Option<&mut dyn DbSession>,
+    ) -> Result<Option<LoroDoc>, String> {
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err("quest source is closed".into());
         }
@@ -54,7 +74,7 @@ impl LoroQuestDocDataSource {
         if let Some(db) = db {
             if let Some(bytes) = db.quest_snapshot(id)? {
                 doc.import(&bytes).map_err(|e| e.to_string())?;
-                Self::read_contents(&doc, id, "")?;
+                Self::read_contents(&doc, native, "")?;
                 return Ok(Some(doc));
             }
         }
@@ -75,8 +95,72 @@ impl LoroQuestDocDataSource {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         doc.import_batch(&bytes).map_err(|e| e.to_string())?;
-        Self::read_contents(&doc, id, "")?;
+        Self::read_contents(&doc, native, "")?;
         Ok(Some(doc))
+    }
+
+    pub(crate) fn read_copy(
+        &self,
+        id: &str,
+        native: &str,
+        space: &str,
+    ) -> Result<(Quest, Vec<QuestOccurrence>), String> {
+        let doc = self
+            .open_with_id(id, native, None)?
+            .ok_or("The quest document is absent.")?;
+        Self::read_local_contents(&doc, id, space)
+    }
+
+    pub(crate) fn create_copy(
+        &self,
+        quest: &Quest,
+        native: &str,
+        days: &[QuestOccurrence],
+    ) -> Result<(), String> {
+        let doc = Self::copy_doc(quest, native, days)?;
+        self.save(&quest.id, &doc, &loro::VersionVector::default(), None)
+    }
+
+    pub(super) fn backup_copy(bytes: &[u8], local: &str, native: &str) -> Result<Vec<u8>, String> {
+        let doc = LoroSpaceDocDataSource::read_full_doc(bytes)?;
+        let (quest, days) = Self::read_contents(&doc, native, "")?;
+        Self::copy_doc(&quest, local, &days)?
+            .export(ExportMode::Snapshot)
+            .map_err(|error| error.to_string())
+    }
+
+    fn copy_doc(quest: &Quest, native: &str, days: &[QuestOccurrence]) -> Result<LoroDoc, String> {
+        let doc = Self::new_doc(native)?;
+        LoroSpaceDocDataSource::write_quest(&doc.get_map("quest"), quest)?;
+        for day in days {
+            Self::write_day(&doc, day)?;
+        }
+        Self::read_contents(&doc, native, "")?;
+        doc.commit();
+        Ok(doc)
+    }
+
+    fn new_doc(id: &str) -> Result<LoroDoc, String> {
+        let doc = LoroDoc::new();
+        let meta = doc.get_map("meta");
+        meta.insert("id", id).map_err(|error| error.to_string())?;
+        meta.insert("format", Self::FORMAT)
+            .map_err(|error| error.to_string())?;
+        Ok(doc)
+    }
+
+    fn read_local_contents(
+        doc: &LoroDoc,
+        id: &str,
+        space: &str,
+    ) -> Result<(Quest, Vec<QuestOccurrence>), String> {
+        let native = LoroSpaceDocDataSource::text(&doc.get_map("meta"), "id")?;
+        let (mut quest, mut days) = Self::read_contents(doc, &native, space)?;
+        quest.id = id.into();
+        for day in &mut days {
+            day.quest_id = id.into();
+        }
+        Ok((quest, days))
     }
 
     pub(super) fn read_contents(
@@ -112,9 +196,10 @@ impl LoroQuestDocDataSource {
     }
 
     fn write_day(doc: &LoroDoc, day: &QuestOccurrence) -> Result<(), String> {
+        let native = LoroSpaceDocDataSource::text(&doc.get_map("meta"), "id")?;
         let map = doc
             .get_map("occurrences")
-            .ensure_mergeable_map(&format!("{}/{}", day.quest_id, day.period_key))
+            .ensure_mergeable_map(&format!("{native}/{}", day.period_key))
             .map_err(|e| e.to_string())?;
         LoroSpaceDocDataSource::write_occurrence(&map, day)
     }
@@ -142,29 +227,21 @@ impl LoroQuestDocDataSource {
         work: impl FnOnce(&LoroDoc) -> Result<(), String>,
     ) -> Result<(), String> {
         let _lock = self.lock.lock().map_err(|e| e.to_string())?;
+        let native = Self::native_id(id, &mut db)?;
         let current = match &mut db {
-            Some(db) => self.open(id, Some(&mut **db))?,
-            None => self.open(id, None)?,
+            Some(db) => self.open_with_id(id, &native, Some(&mut **db))?,
+            None => self.open_with_id(id, &native, None)?,
         };
         let (doc, before) = match current {
             Some(doc) => {
                 let before = doc.oplog_vv();
                 (doc, before)
             }
-            None if create => {
-                let doc = LoroDoc::new();
-                doc.get_map("meta")
-                    .insert("id", id)
-                    .map_err(|e| e.to_string())?;
-                doc.get_map("meta")
-                    .insert("format", Self::FORMAT)
-                    .map_err(|e| e.to_string())?;
-                (doc, loro::VersionVector::default())
-            }
+            None if create => (Self::new_doc(&native)?, loro::VersionVector::default()),
             None => return Err(format!("quest document is absent: {id}")),
         };
         work(&doc)?;
-        Self::read_contents(&doc, id, "")?;
+        Self::read_contents(&doc, &native, "")?;
         doc.set_next_commit_message(&uuid::Uuid::new_v4().to_string());
         doc.commit();
         self.save(id, &doc, &before, db)
@@ -238,7 +315,8 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
         {
             return Err("quest document contents are incomplete".into());
         }
-        let (quest, days) = Self::read_contents(&doc, id, space)?;
+        let native = LoroSpaceDocDataSource::text(&doc.get_map("meta"), "id")?;
+        let (quest, days) = Self::read_local_contents(&doc, id, space)?;
         let change = edit(&quest, &days)?;
         if change.quest_row_changed && change.quest != quest {
             LoroSpaceDocDataSource::write_quest(&doc.get_map("quest"), &change.quest)?;
@@ -248,10 +326,10 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
         }
         for day in &change.removed_occurrences {
             doc.get_map("occurrences")
-                .delete(&format!("{id}/{day}"))
+                .delete(&format!("{native}/{day}"))
                 .map_err(|e| e.to_string())?;
         }
-        Self::read_contents(&doc, id, space)?;
+        Self::read_contents(&doc, &native, space)?;
         doc.set_next_commit_message(&uuid::Uuid::new_v4().to_string());
         doc.commit();
         if doc.oplog_vv() == before {
@@ -266,7 +344,7 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
         db: Option<&mut dyn DbSession>,
     ) -> Result<Vec<QuestOccurrence>, String> {
         let _lock = self.lock.lock().map_err(|e| e.to_string())?;
-        Self::read_occurrences(&self.read(id, db)?, id)
+        Ok(Self::read_local_contents(&self.read(id, db)?, id, "")?.1)
     }
     fn write_occurrence(
         &self,
@@ -282,8 +360,9 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
         db: Option<&mut dyn DbSession>,
     ) -> Result<(), String> {
         self.update(id, false, db, |doc| {
+            let native = LoroSpaceDocDataSource::text(&doc.get_map("meta"), "id")?;
             doc.get_map("occurrences")
-                .delete(&format!("{id}/{day}"))
+                .delete(&format!("{native}/{day}"))
                 .map_err(|e| e.to_string())
         })
     }
@@ -334,7 +413,7 @@ impl QuestDocDataSource for LoroQuestDocDataSource {
         };
         let before = doc.oplog_vv();
         doc.import(bytes).map_err(|e| e.to_string())?;
-        Self::read_contents(&doc, id, "")?;
+        Self::read_contents(&doc, &Self::native_id(id, &mut db)?, "")?;
         if doc.is_shallow()
             || doc
                 .export_pending_updates()

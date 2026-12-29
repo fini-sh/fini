@@ -431,66 +431,69 @@ impl LoroSpaceDocDataSource {
         Ok(true)
     }
 
+    fn write_quest_snapshot(
+        &self,
+        quest: &Quest,
+        local: bool,
+        db: &mut dyn DbSession,
+    ) -> Result<(), String> {
+        let space = &quest.space_id;
+        self.read_space_snapshot(space, db)?;
+        if let Some(row) = db
+            .quest_spaces(None)?
+            .into_iter()
+            .find(|row| row.0 == quest.id)
+        {
+            if &row.1 != space || local {
+                return Err("The quest is in a different space.".into());
+            }
+            Self::check_quest_device_number(db, &quest.id, space, Some(&row.2))?;
+            if quest.moved_to.is_none()
+                && self
+                    .quests
+                    .get(&quest.id, space, Some(db))?
+                    .moved_to
+                    .is_some()
+            {
+                return Err("Fini cannot restore a moved quest.".into());
+            }
+            return self.quests.write(quest, Some(db));
+        }
+        let key = Self::quest_device_key(&quest.id);
+        if db.quest_copy(&quest.id)?.is_some()
+            || db.quest_is_removed(&quest.id, space)?
+            || db.find_setting(&key)?.is_some()
+            || db
+                .find_setting(&Self::quest_device_number_key(&quest.id))?
+                .is_some()
+        {
+            return Err("Fini already has this quest.".into());
+        }
+        let number = uuid::Uuid::new_v4().to_string();
+        db.write(LocalWrite::QuestSpace(
+            quest.id.clone(),
+            space.clone(),
+            number.clone(),
+            local,
+        ))?;
+        if local {
+            db.write(LocalWrite::Setting(key, number))?;
+        }
+        self.quests.create(quest, Some(db))
+    }
+
     fn write_quest_data(&self, space: &str, quest: &Quest, local: bool) -> Result<(), String> {
         if quest.space_id != space || !Self::is_id(&quest.id) {
             return Err("The quest ID or space does not match.".into());
         }
-        self.write_space_data(|mut db| {
+        self.write_space_data(|db| {
             let _lock = self.docs.lock().map_err(|e| e.to_string())?;
-            let key = Self::quest_device_key(&quest.id);
-            if let Some(db) = db.as_deref_mut() {
-                self.read_space_snapshot(space, db)?;
-                if let Some(row) = db
-                    .quest_spaces(None)?
-                    .into_iter()
-                    .find(|row| row.0 == quest.id)
-                {
-                    if row.1 != space || local {
-                        return Err("The quest is in a different space.".into());
-                    }
-                    Self::check_quest_device_number(db, &quest.id, space, Some(&row.2))?;
-                    if quest.moved_to.is_none()
-                        && self
-                            .quests
-                            .get(&quest.id, space, Some(db))?
-                            .moved_to
-                            .is_some()
-                    {
-                        return Err("Fini cannot restore a moved quest.".into());
-                    }
-                    return self.quests.write(quest, Some(db));
-                }
-                if db.quest_is_removed(&quest.id, space)?
-                    || db.find_setting(&key)?.is_some()
-                    || db
-                        .find_setting(&Self::quest_device_number_key(&quest.id))?
-                        .is_some()
-                {
-                    return Err("Fini already has this quest.".into());
-                }
-                let number = uuid::Uuid::new_v4().to_string();
-                db.write(LocalWrite::QuestSpace(
-                    quest.id.clone(),
-                    space.into(),
-                    number.clone(),
-                    local,
-                ))?;
-                if local {
-                    db.write(LocalWrite::Setting(key, number))?;
-                }
-                return self.quests.create(quest, Some(db));
+            if let Some(db) = db {
+                return self.write_quest_snapshot(quest, local, db);
             }
             let number = uuid::Uuid::new_v4().to_string();
             self.source(space)?.update_doc(space, |doc| {
                 let numbers = Self::read_quest_numbers(doc)?;
-                if let Some(db) = db.as_deref_mut() {
-                    Self::check_quest_device_number(
-                        db,
-                        &quest.id,
-                        space,
-                        numbers.get(&quest.id).map(String::as_str),
-                    )?;
-                }
                 if local {
                     if doc.get_map("quests").get(&quest.id).is_some() {
                         return Err("Fini already has this quest.".into());
@@ -511,11 +514,7 @@ impl LoroSpaceDocDataSource {
                         .map_err(|error| error.to_string())?;
                 }
                 Ok(())
-            })?;
-            if let Some(db) = db.filter(|_| local) {
-                db.write(LocalWrite::Setting(key, number))?;
-            }
-            Ok(())
+            })
         })
     }
 
@@ -674,6 +673,21 @@ impl LoroSpaceDocDataSource {
         }
     }
 
+    fn new_space_doc(space: &Space) -> Result<LoroDoc, String> {
+        let doc = LoroDoc::new();
+        let meta = doc.get_map("meta");
+        for (key, value) in [
+            ("id", space.id.as_str()),
+            ("format", Self::FORMAT),
+            ("name", space.name.as_str()),
+            ("created_at", space.created_at.as_str()),
+        ] {
+            meta.insert(key, value).map_err(|e| e.to_string())?;
+        }
+        doc.commit();
+        Ok(doc)
+    }
+
     fn read_cache(doc: &LoroDoc, id: &str) -> Result<Space, String> {
         Self::read_maps(doc, &["meta", "quests"])?;
         let meta = doc.get_map("meta");
@@ -741,6 +755,16 @@ impl LoroSpaceDocDataSource {
 
     pub(crate) fn quest_numbers(&self, space: &str) -> Result<BTreeMap<String, String>, String> {
         Self::read_quest_numbers(&self.read_space_doc(space)?)
+    }
+
+    pub(crate) fn write_quest_copy(&self, space: &str, id: &str) -> Result<(), String> {
+        let number = uuid::Uuid::new_v4().to_string();
+        self.source(space)?.update_doc(space, |doc| {
+            doc.get_map("quests")
+                .insert(id, number.as_str())
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
     }
 
     pub(super) fn read_full_doc(bytes: &[u8]) -> Result<LoroDoc, String> {
@@ -822,6 +846,7 @@ impl LoroSpaceDocDataSource {
         let mut quests = Vec::new();
         for (id, _, number, _) in db.quest_spaces(Some(space))? {
             let vector = self.quests.version_vector(&id, Some(db))?;
+            let (id, number) = Self::peer_quest_id(db, space, id, number)?;
             quests.push((id, number, vector));
         }
         quests.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -854,9 +879,43 @@ impl LoroSpaceDocDataSource {
         let mut quests = Vec::new();
         for (id, _, number, _) in db.quest_spaces(Some(space))? {
             let native = self.quests.export_snapshot(&id, Some(db))?;
+            let (id, number) = Self::peer_quest_id(db, space, id, number)?;
             quests.push((id, number, native));
         }
+        quests.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Self::write_peer_data(space, data, quests, db)
+    }
+
+    fn peer_quest_id(
+        db: &mut dyn DbSession,
+        space: &str,
+        id: String,
+        number: String,
+    ) -> Result<(String, String), String> {
+        let Some(copy) = db.quest_copy(&id)? else {
+            return Ok((id, number));
+        };
+        if space != copy.space_id || number != Self::migration_quest_number(space, &id) {
+            return Err("The quest copy space or number does not agree.".into());
+        }
+        let number = Self::migration_quest_number(space, &copy.quest_id);
+        Ok((copy.quest_id, number))
+    }
+
+    fn local_quest_id(
+        db: &mut dyn DbSession,
+        space: &str,
+        id: String,
+        number: String,
+    ) -> Result<Option<(String, String)>, String> {
+        if let Some(local) = db.quest_copy_id(space, &id)? {
+            if number != Self::migration_quest_number(space, &id) {
+                return Ok(None);
+            }
+            let number = Self::migration_quest_number(space, &local);
+            return Ok(Some((local, number)));
+        }
+        Ok(db.quest_copy(&id)?.is_none().then_some((id, number)))
     }
 
     fn write_peer_data<T: serde::Serialize>(
@@ -865,12 +924,18 @@ impl LoroSpaceDocDataSource {
         quests: Vec<T>,
         db: &mut dyn DbSession,
     ) -> Result<Vec<u8>, String> {
+        let mut removals = db
+            .list_quest_removals(space)?
+            .into_iter()
+            .map(|(id, number)| Self::peer_quest_id(db, space, id, number))
+            .collect::<Result<Vec<_>, _>>()?;
+        removals.sort_unstable();
         serde_json::to_vec(&PeerData(
             Self::PEER_VERSION,
             space.into(),
             data,
             quests,
-            db.list_quest_removals(space)?,
+            removals,
         ))
         .map_err(|error| error.to_string())
     }
@@ -936,13 +1001,35 @@ impl LoroSpaceDocDataSource {
                 .map(|(id, space, number, _)| (id, (space, number)))
                 .collect();
             let mut current_quests = Vec::new();
-            for (id, number, native) in quests {
+            let mut skipped_copy = false;
+            for (peer_id, number, native) in quests {
+                let Some((id, number)) = Self::local_quest_id(db, space, peer_id.clone(), number)?
+                else {
+                    return Ok(Err("The peer quest space or number does not agree.".into()));
+                };
                 if db.quest_is_removed(&id, space)? {
                     continue;
+                }
+                if id != peer_id {
+                    let doc = Self::read_full_doc(&native)?;
+                    let (quest, _) =
+                        super::LoroQuestDocDataSource::read_contents(&doc, &peer_id, space)?;
+                    if quest.moved_to.is_some() {
+                        return Ok(Err("The peer cannot move this quest copy.".into()));
+                    }
                 }
                 let owner = db.find_setting(&Self::quest_device_key(&id))?;
                 let first_share = db.find_setting(&Self::quest_device_number_key(&id))?;
                 if let Some((placed_space, placed_number)) = placements.get(&id) {
+                    if placed_space != space
+                        && peer.is_some()
+                        && id == peer_id
+                        && number == Self::migration_quest_number(space, &id)
+                    {
+                        // Leave the quest in its space. Other quests in this update can still change.
+                        skipped_copy = true;
+                        continue;
+                    }
                     let peer_number = Self::quest_device_number(space, &number)?;
                     if placed_space != space
                         || placed_number != &number
@@ -959,7 +1046,7 @@ impl LoroSpaceDocDataSource {
                             Self::read_full_doc(&self.quests.export_snapshot(&id, Some(db))?)?;
                         doc.import(&native).map_err(|error| error.to_string())?;
                         let (after, _) =
-                            super::LoroQuestDocDataSource::read_contents(&doc, &id, space)?;
+                            super::LoroQuestDocDataSource::read_contents(&doc, &peer_id, space)?;
                         if before.moved_to != after.moved_to {
                             return Ok(Err("The peer cannot restore a moved quest.".into()));
                         }
@@ -975,7 +1062,17 @@ impl LoroSpaceDocDataSource {
                 }
                 current_quests.push((id, number, native));
             }
+            if skipped_copy && current_quests.is_empty() {
+                return Ok(Err("The peer quest space or number does not agree.".into()));
+            }
+            let mut local_removals = Vec::new();
             for (id, number) in removals {
+                let Some(removal) = Self::local_quest_id(db, space, id, number)? else {
+                    return Ok(Err("The peer quest space or number does not agree.".into()));
+                };
+                local_removals.push(removal);
+            }
+            for (id, number) in local_removals {
                 // A removal cannot set the first share. If content arrives later,
                 // its quest number can be recorded. The next comparison with a
                 // peer that has the removal mark sends the removal again.
@@ -1553,15 +1650,17 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
         Ok(result)
     }
 
+    fn get_quest_in(&self, id: &str, db: &mut dyn DbSession) -> Result<Option<Quest>, String> {
+        db.quest_spaces(None)?
+            .into_iter()
+            .find(|row| row.0 == id)
+            .map(|(_, space, _, _)| self.quests.get(id, &space, Some(db)))
+            .transpose()
+    }
+
     fn get_quest(&self, id: &str) -> Result<Option<Quest>, String> {
         if let Some(db) = self.local_data()? {
-            return db.read(|db| {
-                db.quest_spaces(None)?
-                    .into_iter()
-                    .find(|row| row.0 == id)
-                    .map(|(_, space, _, _)| self.quests.get(id, &space, Some(db)))
-                    .transpose()
-            });
+            return db.read(|db| self.get_quest_in(id, db));
         }
         for space in self.space_ids()? {
             if let Some(quest) = self
@@ -1573,6 +1672,24 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
             }
         }
         Ok(None)
+    }
+
+    fn create_space_in(&self, space: &Space, db: &mut dyn DbSession) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("space source is closed".into());
+        }
+        if self.space_path(&space.id)?.exists()
+            || db.list_spaces()?.iter().any(|row| row.id == space.id)
+        {
+            return Err(format!("space already exists: {}", space.id));
+        }
+        let doc = Self::new_space_doc(space)?;
+        let bytes = doc
+            .export(ExportMode::Snapshot)
+            .map_err(|e| e.to_string())?;
+        db.write(LocalWrite::Space(space.clone()))?;
+        db.write(LocalWrite::SpaceSnapshot(space.clone(), bytes))?;
+        self.space_in(&space.id, db).map(|_| ())
     }
 
     fn create_space(&self, space: &Space) -> Result<(), String> {
@@ -1591,20 +1708,7 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
             return Err(format!("space already exists: {}", space.id));
         }
         let result: Result<(), String> = (|| {
-            let doc = LoroDoc::new();
-            doc.get_map("meta")
-                .insert("id", space.id.as_str())
-                .map_err(|e| e.to_string())?;
-            doc.get_map("meta")
-                .insert("format", Self::FORMAT)
-                .map_err(|e| e.to_string())?;
-            doc.get_map("meta")
-                .insert("name", space.name.as_str())
-                .map_err(|e| e.to_string())?;
-            doc.get_map("meta")
-                .insert("created_at", space.created_at.as_str())
-                .map_err(|e| e.to_string())?;
-            doc.commit();
+            let doc = Self::new_space_doc(space)?;
             let bytes = doc
                 .export(ExportMode::Snapshot)
                 .map_err(|e| e.to_string())?;
@@ -1683,6 +1787,13 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
 
     fn write_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String> {
         self.write_quest_data(space_id, quest, false)
+    }
+    fn write_quest_in(&self, quest: &Quest, db: &mut dyn DbSession) -> Result<(), String> {
+        if !Self::is_id(&quest.id) {
+            return Err("The quest ID or space does not match.".into());
+        }
+        let _lock = self.docs.lock().map_err(|e| e.to_string())?;
+        self.write_quest_snapshot(quest, false, db)
     }
 
     fn update_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String> {
@@ -1763,15 +1874,25 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
 
     fn write_occurrence(&self, space_id: &str, day: &QuestOccurrence) -> Result<(), String> {
         self.write_space_data(|db| {
-            let _lock = self.docs.lock().map_err(|e| e.to_string())?;
             if let Some(db) = db {
-                self.check_quest_space(Some(db), space_id, &day.quest_id)?;
-                self.quests.write_occurrence(day, Some(db))
+                self.write_occurrence_in(space_id, day, db)
             } else {
+                let _lock = self.docs.lock().map_err(|e| e.to_string())?;
                 self.check_quest_space(None, space_id, &day.quest_id)?;
                 self.quests.write_occurrence(day, None)
             }
         })
+    }
+
+    fn write_occurrence_in(
+        &self,
+        space_id: &str,
+        day: &QuestOccurrence,
+        db: &mut dyn DbSession,
+    ) -> Result<(), String> {
+        let _lock = self.docs.lock().map_err(|e| e.to_string())?;
+        self.check_quest_space(Some(db), space_id, &day.quest_id)?;
+        self.quests.write_occurrence(day, Some(db))
     }
 
     fn delete_occurrence(&self, space_id: &str, quest_id: &str, day: &str) -> Result<(), String> {
@@ -2156,8 +2277,14 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
         let doc = self.read_space_snapshot(space_id, db)?;
         let space = Self::read_cache(&doc, space_id)?;
         let mut snapshots = BTreeMap::new();
-        for (id, _, _, _) in db.quest_spaces(Some(space_id))? {
+        for (id, _, number, _) in db.quest_spaces(Some(space_id))? {
             let bytes = self.quests.export_snapshot(&id, Some(db))?;
+            let (native, _) = Self::peer_quest_id(db, space_id, id.clone(), number)?;
+            let bytes = if id == native {
+                bytes
+            } else {
+                super::LoroQuestDocDataSource::backup_copy(&bytes, &id, &native)?
+            };
             snapshots.insert(id, bytes);
         }
         serde_json::to_vec(&(space, snapshots.into_iter().collect::<Vec<_>>()))

@@ -709,6 +709,9 @@ fn top_level_import_verify_reports_missing_custom_space_mapping_without_mutating
                 created_at: crate::services::db::utc_now(),
             })
             .expect("seed target database");
+        diesel::sql_query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&mut *target.pool.connection())
+            .expect("write target changes to the database file");
         drop(target);
         let target_before =
             std::fs::read(&target_db_path).expect("read target database before verify");
