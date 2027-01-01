@@ -966,7 +966,8 @@ impl<'a> QuestDocsImport<'a> {
         }
         fs::create_dir(next.join("spaces")).map_err(|error| error.to_string())?;
         fs::create_dir(next.join("quests")).map_err(|error| error.to_string())?;
-        let mut quest_ids = BTreeSet::new();
+        let mut quests = Vec::new();
+        let mut marks = Vec::new();
         for row in rows {
             let mut parts = Path::new(&row.id).components();
             if row.id.contains(['/', '\\', ':', '\0'])
@@ -976,16 +977,24 @@ impl<'a> QuestDocsImport<'a> {
                 return Err("Invalid space ID in SQLite.".into());
             }
             let doc = Self::read_doc(&old.join(&row.id))?;
-            let (space, quests, days) = Archive::read_space_doc(&row.id, &doc)?;
-            source.create_space(&space)?;
-            for quest in quests {
-                if !quest_ids.insert(quest.id.clone()) {
-                    return Err(format!("More than one space contains quest {}. Fini did not change the source files.", quest.id));
-                }
-                source.create_quest(&space.id, &quest)?;
+            let (space, space_quests, days) = Archive::read_space_doc(&row.id, &doc)?;
+            let ids: BTreeSet<_> = space_quests.iter().map(|quest| &quest.id).collect();
+            if days.iter().any(|day| !ids.contains(&day.quest_id)) {
+                return Err("An occurrence has no quest in its space.".into());
             }
-            for day in days {
-                source.write_occurrence(&space.id, &day)?;
+            source.create_space(&space)?;
+            quests.extend(space_quests);
+            marks.extend(days.into_iter().map(|day| (space.id.clone(), day)));
+        }
+        let selected = Archive::select_quests(&quests, &marks)?;
+        let mut placements = BTreeMap::new();
+        for quest in &selected {
+            source.create_quest(&quest.space_id, quest)?;
+            placements.insert(&quest.id, &quest.space_id);
+        }
+        for (space, day) in marks {
+            if placements.get(&day.quest_id) == Some(&&space) {
+                source.write_occurrence(&space, &day)?;
             }
         }
         SpaceDocsImport::sync_directory(&next.join("spaces"))?;

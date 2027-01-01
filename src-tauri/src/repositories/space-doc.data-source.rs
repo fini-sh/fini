@@ -83,7 +83,13 @@ pub trait SpaceDocDataSource: Send + Sync {
         self.list_occurrences(space_id)
     }
     fn get_quest(&self, id: &str) -> Result<Option<Quest>, String>;
+    fn find_quest(
+        &self,
+        id: &str,
+        db_session: &mut dyn super::DbSession,
+    ) -> Result<Option<Quest>, String>;
     fn create_space(&self, space: &Space) -> Result<(), String>;
+    fn create_space_in(&self, space: &Space, db: &mut dyn super::DbSession) -> Result<(), String>;
     fn update_space(&self, space: &Space) -> Result<(), String>;
     fn update_space_in(
         &self,
@@ -95,6 +101,7 @@ pub trait SpaceDocDataSource: Send + Sync {
     fn create_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String>;
     /// Write quest values from a backup, including a moved deletion record.
     fn write_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String>;
+    fn write_quest_in(&self, quest: &Quest, db: &mut dyn super::DbSession) -> Result<(), String>;
     fn update_quest(&self, space_id: &str, quest: &Quest) -> Result<(), String>;
     fn write_quest_edit(
         &self,
@@ -110,6 +117,12 @@ pub trait SpaceDocDataSource: Send + Sync {
         destination: &str,
     ) -> Result<(Quest, Vec<QuestOccurrence>), String>;
     fn write_occurrence(&self, space_id: &str, occurrence: &QuestOccurrence) -> Result<(), String>;
+    fn update_occurrence_mark(
+        &self,
+        space_id: &str,
+        mark: &QuestOccurrence,
+        db_session: &mut dyn super::DbSession,
+    ) -> Result<(), String>;
     fn delete_occurrence(
         &self,
         space_id: &str,
@@ -196,6 +209,35 @@ pub struct SpaceDocScope {
 }
 
 impl SpaceDocScope {
+    fn get_quest_from(
+        &self,
+        id: &str,
+        mut list: impl FnMut(&str) -> Result<Vec<Quest>, String>,
+    ) -> Result<Option<Quest>, String> {
+        for space in &self.ids {
+            // The first space is the displayed quest's source, not a move destination.
+            let quest = list(space)?
+                .into_iter()
+                .filter(|quest| quest.id == id)
+                .min_by(|a, b| {
+                    (
+                        a.moved_to.is_none(),
+                        a.deleted_at.is_some(),
+                        a.space_id.as_bytes(),
+                    )
+                        .cmp(&(
+                            b.moved_to.is_none(),
+                            b.deleted_at.is_some(),
+                            b.space_id.as_bytes(),
+                        ))
+                });
+            if quest.is_some() {
+                return Ok(quest);
+            }
+        }
+        Ok(None)
+    }
+
     pub fn new(source: std::sync::Arc<dyn SpaceDocDataSource>, ids: Vec<String>) -> Self {
         Self { source, ids }
     }
@@ -260,35 +302,22 @@ impl SpaceDocDataSource for SpaceDocScope {
         self.source.list_occurrences_in(id, db)
     }
     fn get_quest(&self, id: &str) -> Result<Option<Quest>, String> {
-        let mut candidates = Vec::new();
-        for space_id in &self.ids {
-            candidates.extend(
-                self.source
-                    .list_quests(space_id)?
-                    .into_iter()
-                    .filter(|quest| quest.id == id),
-            );
-            // The first space is the displayed quest's source, not a move destination.
-            if !candidates.is_empty() {
-                break;
-            }
-        }
-        Ok(candidates.into_iter().min_by(|a, b| {
-            (
-                a.moved_to.is_none(),
-                a.deleted_at.is_some(),
-                a.space_id.as_bytes(),
-            )
-                .cmp(&(
-                    b.moved_to.is_none(),
-                    b.deleted_at.is_some(),
-                    b.space_id.as_bytes(),
-                ))
-        }))
+        self.get_quest_from(id, |space| self.source.list_quests(space))
+    }
+    fn find_quest(
+        &self,
+        id: &str,
+        db_session: &mut dyn super::DbSession,
+    ) -> Result<Option<Quest>, String> {
+        self.get_quest_from(id, |space| self.source.list_quests_in(space, db_session))
     }
     fn create_space(&self, space: &Space) -> Result<(), String> {
         self.check(&space.id)?;
         self.source.create_space(space)
+    }
+    fn create_space_in(&self, space: &Space, db: &mut dyn super::DbSession) -> Result<(), String> {
+        self.check(&space.id)?;
+        self.source.create_space_in(space, db)
     }
     fn update_space(&self, space: &Space) -> Result<(), String> {
         self.check(&space.id)?;
@@ -314,6 +343,10 @@ impl SpaceDocDataSource for SpaceDocScope {
     fn write_quest(&self, id: &str, quest: &Quest) -> Result<(), String> {
         self.check(id)?;
         self.source.write_quest(id, quest)
+    }
+    fn write_quest_in(&self, quest: &Quest, db: &mut dyn super::DbSession) -> Result<(), String> {
+        self.check(&quest.space_id)?;
+        self.source.write_quest_in(quest, db)
     }
     fn update_quest(&self, id: &str, quest: &Quest) -> Result<(), String> {
         self.check(id)?;
@@ -343,6 +376,16 @@ impl SpaceDocDataSource for SpaceDocScope {
     fn write_occurrence(&self, id: &str, day: &QuestOccurrence) -> Result<(), String> {
         self.check(id)?;
         self.source.write_occurrence(id, day)
+    }
+    fn update_occurrence_mark(
+        &self,
+        space_id: &str,
+        mark: &QuestOccurrence,
+        db_session: &mut dyn super::DbSession,
+    ) -> Result<(), String> {
+        self.check(space_id)?;
+        self.source
+            .update_occurrence_mark(space_id, mark, db_session)
     }
     fn delete_occurrence(&self, id: &str, quest: &str, day: &str) -> Result<(), String> {
         self.check(id)?;

@@ -3,7 +3,8 @@ use crate::models::*;
 #[cfg(feature = "ui-plane")]
 use crate::commands::ReadyState as State;
 use crate::repositories::{
-    LocalWrite, LoroSpaceDocDataSource, QuestRepository, SpaceDocDataSource, SpaceRepository,
+    DbSession, LocalWrite, LoroSpaceDocDataSource, QuestRepository, SpaceDocDataSource,
+    SpaceRepository,
 };
 use crate::schema::{focus_history, notification_snoozes, quests, reminders, spaces};
 use crate::services::db::space_docs_import::{
@@ -320,7 +321,7 @@ pub fn export_backup(
             reminders,
             db.list_focus_history()?
                 .into_iter()
-                .filter(|row| quest_ids.contains(&row.quest_id))
+                .filter(|row| quest_ids.contains(&row.quest_id) && selected.contains(&row.space_id))
                 .collect::<Vec<_>>(),
             db.list_snoozes()?
                 .into_iter()
@@ -421,19 +422,22 @@ pub fn compare_import(
     mappings: &[BackupSpaceMappingInput],
 ) -> Result<BackupImportPreflight, String> {
     let archive = open_zip(path)?;
-    let selected = archive.selected_quests();
-    let local = spaces.list()?;
-    let map = space_map(&local, &archive.spaces, mappings)?;
-    let required = archive
-        .spaces
-        .iter()
-        .filter(|space| !map.contains_key(&space.id))
-        .map(|space| BackupSpaceMappingRequest {
-            backup_space_id: space.id.clone(),
-            backup_space_name: space.name.clone(),
-        })
-        .collect();
-    let conflicts = list_conflicts(quests, &archive, &selected, &map)?;
+    let selected = Archive::select_quests(&archive.quests, &archive.marks)?;
+    let (required, conflicts) = spaces.local_data().read(|db_session| {
+        let local = spaces.list_in(db_session)?;
+        let map = space_map(&local, &archive.spaces, mappings)?;
+        let required = archive
+            .spaces
+            .iter()
+            .filter(|space| !map.contains_key(&space.id))
+            .map(|space| BackupSpaceMappingRequest {
+                backup_space_id: space.id.clone(),
+                backup_space_name: space.name.clone(),
+            })
+            .collect();
+        let conflicts = list_conflicts(quests, &archive, &selected, &map, db_session)?;
+        Ok((required, conflicts))
+    })?;
     Ok(BackupImportPreflight {
         manifest: archive.manifest,
         required_space_mappings: required,
@@ -485,8 +489,31 @@ pub(crate) fn import_backup_data(
     resolutions: &[BackupConflictResolutionInput],
 ) -> Result<(BackupImportResult, Vec<String>, Vec<NotificationSnooze>), String> {
     let archive = open_zip(path)?;
-    let selected = archive.selected_quests();
-    let local_spaces = spaces.list()?;
+    let selected = Archive::select_quests(&archive.quests, &archive.marks)?;
+    // Use one `DbSession` for the two repositories and all import writes.
+    spaces.local_data().write_transaction(|db_session| {
+        restore_backup(
+            spaces,
+            quests,
+            &archive,
+            &selected,
+            mappings,
+            resolutions,
+            db_session,
+        )
+    })
+}
+
+fn restore_backup(
+    spaces: &SpaceRepository,
+    quests: &QuestRepository,
+    archive: &Archive,
+    selected: &[Quest],
+    mappings: &[BackupSpaceMappingInput],
+    resolutions: &[BackupConflictResolutionInput],
+    db_session: &mut dyn DbSession,
+) -> Result<(BackupImportResult, Vec<String>, Vec<NotificationSnooze>), String> {
+    let local_spaces = spaces.list_in(db_session)?;
     let map = space_map(&local_spaces, &archive.spaces, mappings)?;
     if archive
         .spaces
@@ -495,7 +522,7 @@ pub(crate) fn import_backup_data(
     {
         return Err("resolve all backup space mappings before import".to_string());
     }
-    let conflicts = list_conflicts(quests, &archive, &selected, &map)?;
+    let conflicts = list_conflicts(quests, archive, selected, &map, db_session)?;
     let mut choices = HashMap::new();
     for choice in resolutions {
         if !matches!(choice.resolution.as_str(), "local" | "backup") {
@@ -521,14 +548,14 @@ pub(crate) fn import_backup_data(
             .get(&(kind, id))
             .is_some_and(|choice| *choice == "local")
     };
-    let mut skipped_moved_ids = HashSet::new();
-    for source in &selected {
-        let Some(local) = quests.find_stored_record(&source.id)? else {
+    let mut skipped_quest_marks = HashSet::new();
+    for source in selected {
+        let Some(local) = quests.find_local_quest(&source.id, db_session)? else {
             continue;
         };
         if keep_local("quest", &source.id) {
-            if local.moved_to.is_some() {
-                skipped_moved_ids.insert(source.id.clone());
+            if local.moved_to.is_some() || local.space_id != map[&source.space_id] {
+                skipped_quest_marks.insert(source.id.as_str());
             }
         } else if local.moved_to.is_some() && source.moved_to.is_none() {
             return Err(format!(
@@ -544,17 +571,17 @@ pub(crate) fn import_backup_data(
         if !local_spaces.iter().any(|space| &space.id == target) {
             let mut space = source.clone();
             space.id = target.clone();
-            spaces.create_space(&space)?;
+            spaces.create_space_in(&space, db_session)?;
         }
     }
     let mut imported_ids = HashSet::new();
-    for source in &selected {
+    for source in selected {
         if keep_local("quest", &source.id) {
             continue;
         }
         let mut quest = source.clone();
         quest.space_id = map[&quest.space_id].clone();
-        quests.import_quest(&quest)?;
+        quests.import_quest_in(&quest, db_session)?;
         if quest.moved_to.is_none() {
             imported_ids.insert(quest.id);
         }
@@ -567,13 +594,13 @@ pub(crate) fn import_backup_data(
         else {
             continue;
         };
-        if skipped_moved_ids.contains(&mark.quest_id)
+        if skipped_quest_marks.contains(mark.quest_id.as_str())
             || (source.moved_to.is_some() && keep_local("quest", &mark.quest_id))
             || keep_local("quest_occurrence", &mark.sync_id())
         {
             continue;
         }
-        quests.import_occurrence(mark)?;
+        quests.import_occurrence_mark(&map[space_id], mark, db_session)?;
         if source.moved_to.is_none() {
             imported_marks += 1;
         }
@@ -598,35 +625,31 @@ pub(crate) fn import_backup_data(
         .collect::<Vec<_>>();
     reminder_quest_ids.sort();
     reminder_quest_ids.dedup();
-    // All current document writes are durable before this single local-data transaction.
-    spaces.local_data().write_transaction(|db| {
-        let current_reminders = db.list_reminders()?;
-        for source in &archive.local_reminders {
-            if !imported_ids.contains(&source.quest_id) {
-                continue;
-            }
-            let mut row = source.clone();
-            row.scheduled_notification_id = current_reminders
-                .iter()
-                .find(|current| current.id == row.id)
-                .and_then(|current| current.scheduled_notification_id.clone());
-            db.write(LocalWrite::Reminder(row))?;
+    let current_reminders = db_session.list_reminders()?;
+    for source in &archive.local_reminders {
+        if !imported_ids.contains(&source.quest_id) {
+            continue;
         }
-        for source in &archive.local_focus {
-            if !imported_ids.contains(&source.quest_id) {
-                continue;
-            }
-            let mut row = source.clone();
-            if let Some(space) = map.get(&row.space_id) {
-                row.space_id = space.clone();
-            }
-            db.write(LocalWrite::FocusHistory(row))?;
+        let mut row = source.clone();
+        row.scheduled_notification_id = current_reminders
+            .iter()
+            .find(|current| current.id == row.id)
+            .and_then(|current| current.scheduled_notification_id.clone());
+        db_session.write(LocalWrite::Reminder(row))?;
+    }
+    for source in &archive.local_focus {
+        if !imported_ids.contains(&source.quest_id) {
+            continue;
         }
-        for row in &snoozes {
-            db.write(LocalWrite::Snooze(row.clone()))?;
+        let mut row = source.clone();
+        if let Some(space) = map.get(&row.space_id) {
+            row.space_id = space.clone();
         }
-        Ok(())
-    })?;
+        db_session.write(LocalWrite::FocusHistory(row))?;
+    }
+    for row in &snoozes {
+        db_session.write(LocalWrite::Snooze(row.clone()))?;
+    }
     Ok((
         BackupImportResult {
             imported: true,
@@ -826,24 +849,70 @@ impl Archive {
         })
     }
 
-    fn selected_quests(&self) -> Vec<Quest> {
-        let mut selected = BTreeMap::<String, Quest>::new();
-        for quest in &self.quests {
-            if selected.get(&quest.id).is_none_or(|old| {
-                (
-                    quest.moved_to.is_none(),
-                    quest.deleted_at.is_some(),
-                    quest.space_id.as_bytes(),
-                ) < (
-                    old.moved_to.is_none(),
-                    old.deleted_at.is_some(),
-                    old.space_id.as_bytes(),
-                )
-            }) {
-                selected.insert(quest.id.clone(), quest.clone());
+    pub(super) fn select_quests(
+        quests: &[Quest],
+        marks: &[(String, QuestOccurrence)],
+    ) -> Result<Vec<Quest>, String> {
+        let mut copies = BTreeMap::<&str, Vec<&Quest>>::new();
+        for quest in quests {
+            copies.entry(&quest.id).or_default().push(quest);
+        }
+        let move_targets: HashSet<_> = quests
+            .iter()
+            .filter_map(|q| q.moved_to.as_deref())
+            .collect();
+        let mut occurrences = BTreeMap::<(&str, &str), BTreeMap<_, _>>::new();
+        for (space, mark) in marks {
+            if copies
+                .get(mark.quest_id.as_str())
+                .is_some_and(|group| group.len() > 1)
+            {
+                occurrences
+                    .entry((&mark.quest_id, space))
+                    .or_default()
+                    .insert(&mark.period_key, mark);
             }
         }
-        selected.into_values().collect()
+        let mut selected = Vec::with_capacity(copies.len());
+        for (id, group) in copies {
+            if let [quest] = group.as_slice() {
+                selected.push((*quest).clone());
+                continue;
+            }
+            let error = |reason| {
+                format!("More than one space contains quest {id}. {reason} Fini did not change the source files.")
+            };
+            if move_targets.contains(id) || group.iter().any(|q| q.moved_to.is_some()) {
+                return Err(error("A quest move uses this ID."));
+            }
+            let mut live = group.iter().copied().filter(|q| q.deleted_at.is_none());
+            let quest = live
+                .next()
+                .ok_or_else(|| error("No space has a live quest with this ID."))?;
+            if live.next().is_some() {
+                return Err(error("The data does not identify one current space."));
+            }
+            let marks = occurrences.get(&(id, &quest.space_id));
+            for old in group.into_iter().filter(|old| old.deleted_at.is_some()) {
+                if old
+                    .deleted_at
+                    .as_deref()
+                    .and_then(crate::models::quest::parse_utc_timestamp)
+                    .is_none()
+                {
+                    return Err(error("The deletion time is not valid."));
+                }
+                // The old writer only set the deletion time when it retired a quest.
+                let mut previous = old.clone();
+                previous.space_id.clone_from(&quest.space_id);
+                previous.deleted_at = None;
+                if previous != *quest || occurrences.get(&(id, &old.space_id)) != marks {
+                    return Err(error("The quest values or occurrence marks do not agree."));
+                }
+            }
+            selected.push(quest.clone());
+        }
+        Ok(selected)
     }
 }
 
@@ -1147,6 +1216,7 @@ fn list_conflicts(
     archive: &Archive,
     selected: &[Quest],
     map: &HashMap<String, String>,
+    db_session: &mut dyn DbSession,
 ) -> Result<Vec<BackupConflict>, String> {
     let mut result = Vec::new();
     for source in selected {
@@ -1155,7 +1225,7 @@ fn list_conflicts(
         };
         let mut backup = source.clone();
         backup.space_id = destination.clone();
-        if let Some(local) = quests.find_stored_record(&backup.id)? {
+        if let Some(local) = quests.find_local_quest(&backup.id, db_session)? {
             if local != backup {
                 result.push(BackupConflict {
                     entity_type: "quest".to_string(),
@@ -1179,14 +1249,16 @@ fn list_conflicts(
         else {
             continue;
         };
-        if !map.contains_key(space) {
+        let Some(destination) = map.get(space) else {
             continue;
-        }
-        let local = if source.moved_to.is_some() {
-            quests.find_archive_occurrence(&backup.quest_id, &backup.period_key)?
-        } else {
-            quests.find_occurrence(&backup.quest_id, &backup.period_key)?
         };
+        let local = quests.find_local_occurrence_mark(
+            destination,
+            &backup.quest_id,
+            &backup.period_key,
+            source.moved_to.is_some(),
+            db_session,
+        )?;
         if let Some(local) = local {
             if local != *backup {
                 result.push(BackupConflict {
@@ -1263,6 +1335,201 @@ mod tests {
     use crate::repositories::{DbDataSource, DbSession, DieselDbDataSource};
     use crate::services::db::DbPool;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn keep_local_imports_occurrences_only_in_the_same_space() {
+        let folder = ArchiveFolder::new("keep-local-test").unwrap();
+        let repositories = |name: &str| {
+            let root = folder.0.join(name);
+            fs::create_dir(&root).unwrap();
+            let docs = Arc::new(LoroSpaceDocDataSource::new(&root).unwrap());
+            let db = Arc::new(DieselDbDataSource::new(DbPool::open_for_test(
+                &root.join("fini.db"),
+            )));
+            (
+                SpaceRepository::new(docs.clone(), db.clone()),
+                QuestRepository::new(docs, db),
+            )
+        };
+        let (spaces, quests) = repositories("backup");
+        let quest = quests
+            .create(serde_json::from_str(r#"{"space_id":"1","title":"Backup quest"}"#).unwrap())
+            .unwrap();
+        let date = "2026-01-03T00:00:00Z";
+        let mut mark = QuestOccurrence::new(&quest.id, "2026-01-03", date);
+        mark.status = Some(OCCURRENCE_COMPLETED.into());
+        mark.closed_at = Some(date.into());
+        quests.update_occurrence(&mark).unwrap();
+        let path = folder.0.join("backup.zip");
+        export_backup(&spaces, &path, std::slice::from_ref(&quest.space_id)).unwrap();
+        assert_eq!(
+            open_zip(&path).unwrap().marks,
+            vec![(quest.space_id.clone(), mark.clone())]
+        );
+
+        for (space_id, count) in [("2", 0), ("1", 1)] {
+            let (spaces, quests) = repositories(space_id);
+            let local = Quest {
+                space_id: space_id.into(),
+                title: "Local quest".into(),
+                ..quest.clone()
+            };
+            quests.import_quest(&local).unwrap();
+            let preflight = compare_import(&spaces, &quests, &path, &[]).unwrap();
+            assert_eq!(preflight.conflicts.len(), 1);
+            assert_eq!(preflight.conflicts[0].entity_type, "quest");
+            assert_eq!(preflight.conflicts[0].id, local.id);
+            let result = import_backup(
+                &spaces,
+                &quests,
+                &path,
+                &[],
+                &[BackupConflictResolutionInput {
+                    entity_type: "quest".into(),
+                    id: local.id.clone(),
+                    resolution: "local".into(),
+                }],
+            )
+            .unwrap();
+            assert_eq!(quests.get(&local.id).unwrap(), local);
+            assert_eq!((result.quests, result.quest_occurrences), (0, count));
+            let expected = if count == 0 { None } else { Some(mark.clone()) };
+            assert_eq!(
+                quests.find_occurrence(&local.id, &mark.period_key).unwrap(),
+                expected
+            );
+            if count == 0 {
+                let local_mark = QuestOccurrence {
+                    status: Some(OCCURRENCE_ABANDONED.into()),
+                    ..mark.clone()
+                };
+                quests.update_occurrence(&local_mark).unwrap();
+                let preflight = compare_import(&spaces, &quests, &path, &[]).unwrap();
+                assert_eq!(preflight.conflicts.len(), 1);
+                assert_eq!(preflight.conflicts[0].entity_type, "quest");
+            }
+        }
+    }
+
+    #[test]
+    fn import_v4_keeps_one_live_quest_and_its_focus_history() {
+        let folder = ArchiveFolder::new("v4-import-test").unwrap();
+        let db_path = folder.0.join(BACKUP_DB_NAME);
+        let mut conn = SqliteConnection::establish(path_str(&db_path).unwrap()).unwrap();
+        create_backup_schema(&mut conn).unwrap();
+        let date = "2025-01-03T00:00:00Z";
+        let space_names = [("1", "Personal"), ("2", "Family")];
+        for (id, name) in space_names {
+            diesel::insert_into(spaces::table)
+                .values((
+                    spaces::id.eq(id),
+                    spaces::name.eq(name),
+                    spaces::created_at.eq(date),
+                    spaces::item_order.eq(0),
+                ))
+                .execute(&mut conn)
+                .unwrap();
+        }
+        conn.batch_execute(
+            "INSERT INTO focus_history (id, quest_id, space_id, trigger, created_at)
+            VALUES ('focus', 'quest', '1', 'manual', '2025-01-03T00:00:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+        let manifest = BackupManifest {
+            format: BACKUP_FORMAT.into(),
+            version: 4,
+            app_version: "0.4.1".into(),
+            exported_at: date.into(),
+            domains: vec![
+                "spaces".into(),
+                "quests".into(),
+                "quest_occurrences".into(),
+                "focus_history".into(),
+            ],
+            spaces: space_names
+                .into_iter()
+                .map(|(id, name)| ManifestSpace {
+                    id: id.into(),
+                    name: name.into(),
+                })
+                .collect(),
+            counts: ManifestCounts {
+                spaces: 2,
+                quests: 2,
+                quest_occurrences: 2,
+            },
+        };
+        let path = folder.0.join("source.zip");
+        let target = ArchiveFolder::new("v4-import-target-test").unwrap();
+        let docs: Arc<dyn SpaceDocDataSource> =
+            Arc::new(LoroSpaceDocDataSource::new(&target.0).unwrap());
+        let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(DbPool::open_for_test(
+            &target.0.join("target.db"),
+        )));
+        let spaces = SpaceRepository::new(docs.clone(), db.clone());
+        let quests = QuestRepository::new(docs, db);
+
+        for (deleted, different_title) in [(false, false), (true, true), (true, false)] {
+            let mut snapshots = BTreeMap::new();
+            for (id, name) in space_names {
+                let doc = LoroDoc::new();
+                let meta = doc.get_map("meta");
+                meta.insert("name", name).unwrap();
+                meta.insert("created_at", date).unwrap();
+                let quest = doc.get_map("quests").ensure_mergeable_map("quest").unwrap();
+                let rank = Rank::from_legacy(0.0);
+                for (key, value) in [
+                    ("title", if different_title { name } else { "Family" }),
+                    ("status", "active"),
+                    ("energy", "medium"),
+                    ("priority", "medium"),
+                    ("order_rank", rank.as_str()),
+                    ("created_at", date),
+                    ("updated_at", date),
+                ] {
+                    quest.insert(key, value).unwrap();
+                }
+                if id == "1" && deleted {
+                    quest.insert("deleted_at", date).unwrap();
+                }
+                let mark = doc
+                    .get_map("occurrences")
+                    .ensure_mergeable_map("quest/2025-01-03")
+                    .unwrap();
+                for (key, value) in [
+                    ("status", "completed"),
+                    ("created_at", date),
+                    ("updated_at", date),
+                ] {
+                    mark.insert(key, value).unwrap();
+                }
+                snapshots.insert(id.into(), doc.export(loro::ExportMode::Snapshot).unwrap());
+            }
+            export_zip(&path, &manifest, &db_path, &snapshots).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let result = import_cli(&spaces, &quests, &path, true);
+            if deleted && !different_title {
+                let result = result.unwrap();
+                assert_eq!((result.quests, result.quest_occurrences), (1, 1));
+                let quest = quests.get("quest").unwrap();
+                assert_eq!((&*quest.space_id, &*quest.title), ("2", "Family"));
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .contains("More than one space contains quest quest"));
+                assert!(quests.find_stored_record("quest").unwrap().is_none());
+            }
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        let exported = folder.0.join("export.zip");
+        export_backup(&spaces, &exported, &["2".into()]).unwrap();
+        assert!(open_zip(&exported).unwrap().local_focus.is_empty());
+        export_backup(&spaces, &exported, &["1".into(), "2".into()]).unwrap();
+        let archive = open_zip(&exported).unwrap();
+        assert_eq!(archive.local_focus.len(), 1);
+        assert_eq!(archive.local_focus[0].space_id, "1");
+    }
 
     /// Change the space after the database read ends, before the archive is written.
     struct RenameDbDataSource {

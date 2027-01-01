@@ -1,4 +1,4 @@
-use super::{DbDataSource, LocalWrite, SpaceDocDataSource};
+use super::{DbDataSource, DbSession, LocalWrite, SpaceDocDataSource};
 use crate::models::{
     ChannelKind, CreateSpaceInput, Quest, QuestOccurrence, Reminder, Space, UpdateSpaceInput,
 };
@@ -25,6 +25,17 @@ impl SpaceRepository {
             result.push(row);
         }
         Ok(result)
+    }
+    pub(crate) fn list_in(&self, db: &mut dyn DbSession) -> Result<Vec<Space>, String> {
+        db.list_spaces()?
+            .into_iter()
+            .map(|mut row| {
+                let space = self.docs.space_in(&row.id, db)?;
+                row.name = space.name;
+                row.created_at = space.created_at;
+                Ok(row)
+            })
+            .collect()
     }
     pub fn get(&self, id: &str) -> Result<Space, String> {
         let mut row = self
@@ -83,6 +94,13 @@ impl SpaceRepository {
             db.write(LocalWrite::Space(space.clone()))?;
             self.docs.space_in(&space.id, db).map(|_| ())
         })
+    }
+    pub(crate) fn create_space_in(
+        &self,
+        space: &Space,
+        db: &mut dyn DbSession,
+    ) -> Result<(), String> {
+        self.docs.create_space_in(space, db)
     }
     pub fn update(&self, id: &str, input: UpdateSpaceInput) -> Result<Space, String> {
         if input.name.is_none() && input.item_order.is_none() {

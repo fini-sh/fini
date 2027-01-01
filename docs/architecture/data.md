@@ -213,6 +213,8 @@ device read; it is not part of the shared document.
 
 The backup carries selected space membership and order, reminders, Focus history
 and snoozes. Local rows must refer to quests and reminders in the archive.
+Focus history also keeps its space ID. Export includes a Focus history row
+only if its space is selected.
 Operating-system notification ids are not portable. Settings, device identity,
 pairs, channels and sync mappings stay outside the backup. Imported device data
 remains local; SpaceSync does not share it.
@@ -223,6 +225,8 @@ counts, not UI list counts. A version 6 archive cannot repeat a quest ID.
 
 Import also accepts formats 3, 4, and 5 through the earlier readers. It does
 not run live database migrations on an archive. Other versions are rejected.
+If an older archive has the same quest ID in two spaces, import uses the
+[quest document conversion rule](#cutover). It does not change the archive.
 Validation rejects unsafe or duplicate ZIP entries, missing or undeclared
 files, invalid snapshots, and incorrect counts or references. Inspection uses
 isolated documents and does not open the live database.
@@ -243,9 +247,10 @@ keeps moved-away records and rejects restoration of a moved source ID.
 
 Import writes values as new document edits through repositories, so imported
 changes can sync. It does not replace live documents with archived snapshots.
-New spaces and document edits become durable before one final SQLite transaction
-for accepted reminders, Focus history and snoozes. There is no archive-wide
-transaction or rollback; a later failure can leave earlier durable writes.
+New spaces, document edits, reminders, Focus history and snoozes become durable
+in one SQLite transaction. A failed transaction leaves them unchanged.
+A quest kept in a different space does not receive occurrence marks from the
+archive.
 
 Device rows follow accepted quest ids and mapped space ids. Local notification
 ids stay local. Import results count choices, not raw archive records: all
@@ -277,9 +282,12 @@ backups use their own reader. A downgrade after cutover is not supported.
 The quest document conversion separates quest content from each old space
 document and keeps the old files. It keeps quest IDs, current values,
 occurrence keys, and device references. It does not copy native edit history.
-If two old spaces contain the same quest ID, startup stops without selecting
-one copy or changing the source files. The conversion uses the existing
-[migration history](../db.md#migration-33).
+If old spaces contain the same quest ID, use its only live copy when the
+other copies have a valid deletion time and their quest values and occurrence
+marks agree. A quest move record for that ID prevents selection. Two live
+records do not identify one current space, even when their values agree. If
+the rule cannot select one copy, stop before changing source data. The
+conversion uses the existing [migration history](../db.md#migration-33).
 
 Interrupted installation or migration requires a durable ownership record for
 that database and migration. New installations retain the original space seed

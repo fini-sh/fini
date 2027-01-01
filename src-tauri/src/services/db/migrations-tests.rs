@@ -1304,6 +1304,89 @@ fn migration_33_keeps_changed_source_and_output_files() {
 }
 
 #[test]
+fn migration_33_keeps_one_live_quest_with_matching_occurrences() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fini.db");
+    let mut conn = open_prior_db(&path, "00000000000031");
+    conn.batch_execute(
+        "INSERT INTO quests (id, space_id, title) VALUES ('quest', '1', 'Current title');
+         INSERT INTO quest_occurrences (quest_id, period_key, status)
+         VALUES ('quest', '2025-01-03', 'completed');",
+    )
+    .unwrap();
+    conn.run_pending_migrations(super::Migrations::new(&path).through_space_docs())
+        .unwrap();
+    drop(conn);
+    let first = dir.path().join("spaces/1/snapshot.bin");
+    let second = dir.path().join("spaces/2/snapshot.bin");
+    let first_bytes = std::fs::read(&first).unwrap();
+    let doc = loro::LoroDoc::new();
+    doc.import(&first_bytes).unwrap();
+    doc.get_map("meta").insert("name", "Family").unwrap();
+    doc.get_map("quests")
+        .ensure_mergeable_map("quest")
+        .unwrap()
+        .insert("deleted_at", "2025-01-04T00:00:00Z")
+        .unwrap();
+    let second_bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
+    let unsafe_copies = [
+        ("quests", "quest", "title", "A different quest edit"),
+        ("quests", "quest", "deleted_at", "Not a date"),
+        ("occurrences", "quest/2025-01-03", "title", "A change"),
+        ("quests", "quest", "moved_to", "another-quest"),
+    ];
+    for (map, id, key, value) in unsafe_copies {
+        let doc = loro::LoroDoc::new();
+        doc.import(&second_bytes).unwrap();
+        doc.get_map(map)
+            .ensure_mergeable_map(id)
+            .unwrap()
+            .insert(key, value)
+            .unwrap();
+        let changed_bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
+        std::fs::write(&second, &changed_bytes).unwrap();
+        let error = try_open_db_at_path(&path).err().unwrap();
+        assert!(error.contains("More than one space contains quest quest"));
+        assert_eq!(std::fs::read(&second).unwrap(), changed_bytes);
+        assert!(!dir.path().join("quests").exists());
+    }
+
+    std::fs::write(&second, &second_bytes).unwrap();
+
+    let mut conn = try_open_db_at_path(&path).unwrap();
+    use crate::schema::quest_spaces;
+    assert_eq!(
+        quest_spaces::table
+            .select((quest_spaces::quest_id, quest_spaces::space_id))
+            .load::<(String, String)>(&mut conn)
+            .unwrap(),
+        vec![("quest".into(), "1".into())]
+    );
+    let docs = LoroSpaceDocDataSource::new(dir.path()).unwrap();
+    let doc = loro::LoroDoc::new();
+    doc.import(&first_bytes).unwrap();
+    let (_, _, marks) = crate::services::backup::Archive::read_space_doc("1", &doc).unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].status.as_deref(), Some("completed"));
+    assert_eq!(docs.list_occurrences("1").unwrap(), marks);
+    let archive = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("old-spaces"))
+        .find(|path| path.is_dir())
+        .unwrap();
+    assert_eq!(
+        std::fs::read(archive.join("1/snapshot.bin")).unwrap(),
+        first_bytes
+    );
+    assert_eq!(
+        std::fs::read(archive.join("2/snapshot.bin")).unwrap(),
+        second_bytes
+    );
+    drop(conn);
+    drop(try_open_db_at_path(&path).unwrap());
+}
+
+#[test]
 fn migration_33_does_not_replace_two_copies_with_one_quest() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fini.db");
