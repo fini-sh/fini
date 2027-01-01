@@ -423,8 +423,8 @@ pub fn compare_import(
 ) -> Result<BackupImportPreflight, String> {
     let archive = open_zip(path)?;
     let selected = Archive::select_quests(&archive.quests, &archive.marks)?;
-    let (required, conflicts) = spaces.local_data().read(|db| {
-        let local = spaces.list_in(db)?;
+    let (required, conflicts) = spaces.local_data().read(|db_session| {
+        let local = spaces.list_in(db_session)?;
         let map = space_map(&local, &archive.spaces, mappings)?;
         let required = archive
             .spaces
@@ -435,7 +435,7 @@ pub fn compare_import(
                 backup_space_name: space.name.clone(),
             })
             .collect();
-        let conflicts = list_conflicts(quests, &archive, &selected, &map, db)?;
+        let conflicts = list_conflicts(quests, &archive, &selected, &map, db_session)?;
         Ok((required, conflicts))
     })?;
     Ok(BackupImportPreflight {
@@ -490,7 +490,8 @@ pub(crate) fn import_backup_data(
 ) -> Result<(BackupImportResult, Vec<String>, Vec<NotificationSnooze>), String> {
     let archive = open_zip(path)?;
     let selected = Archive::select_quests(&archive.quests, &archive.marks)?;
-    spaces.local_data().write_transaction(|db| {
+    // Use one `DbSession` for the two repositories and all import writes.
+    spaces.local_data().write_transaction(|db_session| {
         restore_backup(
             spaces,
             quests,
@@ -498,7 +499,7 @@ pub(crate) fn import_backup_data(
             &selected,
             mappings,
             resolutions,
-            db,
+            db_session,
         )
     })
 }
@@ -510,9 +511,9 @@ fn restore_backup(
     selected: &[Quest],
     mappings: &[BackupSpaceMappingInput],
     resolutions: &[BackupConflictResolutionInput],
-    db: &mut dyn DbSession,
+    db_session: &mut dyn DbSession,
 ) -> Result<(BackupImportResult, Vec<String>, Vec<NotificationSnooze>), String> {
-    let local_spaces = spaces.list_in(db)?;
+    let local_spaces = spaces.list_in(db_session)?;
     let map = space_map(&local_spaces, &archive.spaces, mappings)?;
     if archive
         .spaces
@@ -521,7 +522,7 @@ fn restore_backup(
     {
         return Err("resolve all backup space mappings before import".to_string());
     }
-    let conflicts = list_conflicts(quests, archive, selected, &map, db)?;
+    let conflicts = list_conflicts(quests, archive, selected, &map, db_session)?;
     let mut choices = HashMap::new();
     for choice in resolutions {
         if !matches!(choice.resolution.as_str(), "local" | "backup") {
@@ -549,7 +550,7 @@ fn restore_backup(
     };
     let mut skipped_quest_marks = HashSet::new();
     for source in selected {
-        let Some(local) = quests.find_stored_record_in(&source.id, db)? else {
+        let Some(local) = quests.find_local_quest(&source.id, db_session)? else {
             continue;
         };
         if keep_local("quest", &source.id) {
@@ -570,7 +571,7 @@ fn restore_backup(
         if !local_spaces.iter().any(|space| &space.id == target) {
             let mut space = source.clone();
             space.id = target.clone();
-            spaces.create_space_in(&space, db)?;
+            spaces.create_space_in(&space, db_session)?;
         }
     }
     let mut imported_ids = HashSet::new();
@@ -580,7 +581,7 @@ fn restore_backup(
         }
         let mut quest = source.clone();
         quest.space_id = map[&quest.space_id].clone();
-        quests.import_quest_in(&quest, db)?;
+        quests.import_quest_in(&quest, db_session)?;
         if quest.moved_to.is_none() {
             imported_ids.insert(quest.id);
         }
@@ -599,7 +600,7 @@ fn restore_backup(
         {
             continue;
         }
-        quests.import_occurrence_in(&map[space_id], mark, db)?;
+        quests.import_occurrence_mark(&map[space_id], mark, db_session)?;
         if source.moved_to.is_none() {
             imported_marks += 1;
         }
@@ -624,7 +625,7 @@ fn restore_backup(
         .collect::<Vec<_>>();
     reminder_quest_ids.sort();
     reminder_quest_ids.dedup();
-    let current_reminders = db.list_reminders()?;
+    let current_reminders = db_session.list_reminders()?;
     for source in &archive.local_reminders {
         if !imported_ids.contains(&source.quest_id) {
             continue;
@@ -634,7 +635,7 @@ fn restore_backup(
             .iter()
             .find(|current| current.id == row.id)
             .and_then(|current| current.scheduled_notification_id.clone());
-        db.write(LocalWrite::Reminder(row))?;
+        db_session.write(LocalWrite::Reminder(row))?;
     }
     for source in &archive.local_focus {
         if !imported_ids.contains(&source.quest_id) {
@@ -644,10 +645,10 @@ fn restore_backup(
         if let Some(space) = map.get(&row.space_id) {
             row.space_id = space.clone();
         }
-        db.write(LocalWrite::FocusHistory(row))?;
+        db_session.write(LocalWrite::FocusHistory(row))?;
     }
     for row in &snoozes {
-        db.write(LocalWrite::Snooze(row.clone()))?;
+        db_session.write(LocalWrite::Snooze(row.clone()))?;
     }
     Ok((
         BackupImportResult {
@@ -1215,7 +1216,7 @@ fn list_conflicts(
     archive: &Archive,
     selected: &[Quest],
     map: &HashMap<String, String>,
-    db: &mut dyn DbSession,
+    db_session: &mut dyn DbSession,
 ) -> Result<Vec<BackupConflict>, String> {
     let mut result = Vec::new();
     for source in selected {
@@ -1224,7 +1225,7 @@ fn list_conflicts(
         };
         let mut backup = source.clone();
         backup.space_id = destination.clone();
-        if let Some(local) = quests.find_stored_record_in(&backup.id, db)? {
+        if let Some(local) = quests.find_local_quest(&backup.id, db_session)? {
             if local != backup {
                 result.push(BackupConflict {
                     entity_type: "quest".to_string(),
@@ -1251,12 +1252,12 @@ fn list_conflicts(
         let Some(destination) = map.get(space) else {
             continue;
         };
-        let local = quests.find_archive_occurrence_in(
+        let local = quests.find_local_occurrence_mark(
             destination,
             &backup.quest_id,
             &backup.period_key,
             source.moved_to.is_some(),
-            db,
+            db_session,
         )?;
         if let Some(local) = local {
             if local != *backup {

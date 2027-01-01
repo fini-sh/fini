@@ -83,10 +83,10 @@ pub trait SpaceDocDataSource: Send + Sync {
         self.list_occurrences(space_id)
     }
     fn get_quest(&self, id: &str) -> Result<Option<Quest>, String>;
-    fn get_quest_in(
+    fn find_quest(
         &self,
         id: &str,
-        db: &mut dyn super::DbSession,
+        db_session: &mut dyn super::DbSession,
     ) -> Result<Option<Quest>, String>;
     fn create_space(&self, space: &Space) -> Result<(), String>;
     fn create_space_in(&self, space: &Space, db: &mut dyn super::DbSession) -> Result<(), String>;
@@ -117,11 +117,11 @@ pub trait SpaceDocDataSource: Send + Sync {
         destination: &str,
     ) -> Result<(Quest, Vec<QuestOccurrence>), String>;
     fn write_occurrence(&self, space_id: &str, occurrence: &QuestOccurrence) -> Result<(), String>;
-    fn write_occurrence_in(
+    fn update_occurrence_mark(
         &self,
         space_id: &str,
-        occurrence: &QuestOccurrence,
-        db: &mut dyn super::DbSession,
+        mark: &QuestOccurrence,
+        db_session: &mut dyn super::DbSession,
     ) -> Result<(), String>;
     fn delete_occurrence(
         &self,
@@ -304,12 +304,12 @@ impl SpaceDocDataSource for SpaceDocScope {
     fn get_quest(&self, id: &str) -> Result<Option<Quest>, String> {
         self.get_quest_from(id, |space| self.source.list_quests(space))
     }
-    fn get_quest_in(
+    fn find_quest(
         &self,
         id: &str,
-        db: &mut dyn super::DbSession,
+        db_session: &mut dyn super::DbSession,
     ) -> Result<Option<Quest>, String> {
-        self.get_quest_from(id, |space| self.source.list_quests_in(space, db))
+        self.get_quest_from(id, |space| self.source.list_quests_in(space, db_session))
     }
     fn create_space(&self, space: &Space) -> Result<(), String> {
         self.check(&space.id)?;
@@ -377,14 +377,15 @@ impl SpaceDocDataSource for SpaceDocScope {
         self.check(id)?;
         self.source.write_occurrence(id, day)
     }
-    fn write_occurrence_in(
+    fn update_occurrence_mark(
         &self,
-        id: &str,
-        day: &QuestOccurrence,
-        db: &mut dyn super::DbSession,
+        space_id: &str,
+        mark: &QuestOccurrence,
+        db_session: &mut dyn super::DbSession,
     ) -> Result<(), String> {
-        self.check(id)?;
-        self.source.write_occurrence_in(id, day, db)
+        self.check(space_id)?;
+        self.source
+            .update_occurrence_mark(space_id, mark, db_session)
     }
     fn delete_occurrence(&self, id: &str, quest: &str, day: &str) -> Result<(), String> {
         self.check(id)?;

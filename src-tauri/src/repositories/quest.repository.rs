@@ -203,12 +203,13 @@ impl QuestRepository {
     pub(crate) fn find_stored_record(&self, id: &str) -> Result<Option<Quest>, String> {
         self.docs.get_quest(id)
     }
-    pub(crate) fn find_stored_record_in(
+    /// Use the given `DbSession` to find the quest or its moved deletion record.
+    pub(crate) fn find_local_quest(
         &self,
         id: &str,
-        db: &mut dyn DbSession,
+        db_session: &mut dyn DbSession,
     ) -> Result<Option<Quest>, String> {
-        self.docs.get_quest_in(id, db)
+        self.docs.find_quest(id, db_session)
     }
     pub fn get_quest_space(&self, id: &str) -> Result<(Quest, Space), String> {
         let quest = self.get(id)?;
@@ -252,38 +253,41 @@ impl QuestRepository {
             .into_iter()
             .find(|mark| mark.period_key == day))
     }
-    pub(crate) fn find_archive_occurrence_in(
+    pub(crate) fn find_local_occurrence_mark(
         &self,
         space_id: &str,
-        id: &str,
-        day: &str,
+        quest_id: &str,
+        period_key: &str,
         include_moved: bool,
-        db: &mut dyn DbSession,
+        db_session: &mut dyn DbSession,
     ) -> Result<Option<QuestOccurrence>, String> {
-        let Some(quest) = self.find_stored_record_in(id, db)?.filter(|quest| {
-            quest.space_id == space_id && (include_moved || quest.moved_to.is_none())
-        }) else {
+        let Some(quest) = self
+            .find_local_quest(quest_id, db_session)?
+            .filter(|quest| {
+                quest.space_id == space_id && (include_moved || quest.moved_to.is_none())
+            })
+        else {
             return Ok(None);
         };
         Ok(self
             .docs
-            .list_occurrences_in(&quest.space_id, db)?
+            .list_occurrences_in(&quest.space_id, db_session)?
             .into_iter()
-            .find(|mark| mark.quest_id == id && mark.period_key == day))
+            .find(|mark| mark.quest_id == quest_id && mark.period_key == period_key))
     }
     pub fn update_occurrence(&self, mark: &QuestOccurrence) -> Result<QuestOccurrence, String> {
         let quest = self.find_stored(&mark.quest_id)?.ok_or("quest not found")?;
         self.docs.write_occurrence(&quest.space_id, mark)?;
         Ok(mark.clone())
     }
-    /// Keep raw archive marks, including the marks of moved deletion records.
-    pub(crate) fn import_occurrence_in(
+    /// Keep the marks of moved deletion records. Use the `DbSession` for the import.
+    pub(crate) fn import_occurrence_mark(
         &self,
         space_id: &str,
         mark: &QuestOccurrence,
-        db: &mut dyn DbSession,
+        db_session: &mut dyn DbSession,
     ) -> Result<(), String> {
-        self.docs.write_occurrence_in(space_id, mark, db)
+        self.docs.update_occurrence_mark(space_id, mark, db_session)
     }
     pub fn delete_occurrence(&self, id: &str, day: &str) -> Result<(), String> {
         let quest = self.find_stored(id)?.ok_or("quest not found")?;

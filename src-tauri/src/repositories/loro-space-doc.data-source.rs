@@ -1566,17 +1566,22 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
         Ok(result)
     }
 
-    fn get_quest_in(&self, id: &str, db: &mut dyn DbSession) -> Result<Option<Quest>, String> {
-        db.quest_spaces(None)?
+    fn find_quest(
+        &self,
+        id: &str,
+        db_session: &mut dyn DbSession,
+    ) -> Result<Option<Quest>, String> {
+        db_session
+            .quest_spaces(None)?
             .into_iter()
             .find(|row| row.0 == id)
-            .map(|(_, space, _, _)| self.quests.get(id, &space, Some(db)))
+            .map(|(_, space, _, _)| self.quests.get(id, &space, Some(db_session)))
             .transpose()
     }
 
     fn get_quest(&self, id: &str) -> Result<Option<Quest>, String> {
         if let Some(db) = self.local_data()? {
-            return db.read(|db| self.get_quest_in(id, db));
+            return db.read(|db_session| self.find_quest(id, db_session));
         }
         for space in self.space_ids()? {
             if let Some(quest) = self
@@ -1790,8 +1795,8 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
 
     fn write_occurrence(&self, space_id: &str, day: &QuestOccurrence) -> Result<(), String> {
         self.write_space_data(|db| {
-            if let Some(db) = db {
-                self.write_occurrence_in(space_id, day, db)
+            if let Some(db_session) = db {
+                self.update_occurrence_mark(space_id, day, db_session)
             } else {
                 let _lock = self.docs.lock().map_err(|e| e.to_string())?;
                 self.check_quest_space(None, space_id, &day.quest_id)?;
@@ -1800,15 +1805,15 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
         })
     }
 
-    fn write_occurrence_in(
+    fn update_occurrence_mark(
         &self,
         space_id: &str,
-        day: &QuestOccurrence,
-        db: &mut dyn DbSession,
+        mark: &QuestOccurrence,
+        db_session: &mut dyn DbSession,
     ) -> Result<(), String> {
         let _lock = self.docs.lock().map_err(|e| e.to_string())?;
-        self.check_quest_space(Some(db), space_id, &day.quest_id)?;
-        self.quests.write_occurrence(day, Some(db))
+        self.check_quest_space(Some(db_session), space_id, &mark.quest_id)?;
+        self.quests.write_occurrence(mark, Some(db_session))
     }
 
     fn delete_occurrence(&self, space_id: &str, quest_id: &str, day: &str) -> Result<(), String> {
