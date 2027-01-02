@@ -171,22 +171,7 @@ impl Fixture {
         let settled = self
             .in_session(other, first, async {
                 if let Some((_, updates, received)) = first {
-                    loop {
-                        let wake = self.service.wake.notified();
-                        if self
-                            .service
-                            .sessions
-                            .lock()
-                            .unwrap()
-                            .incoming_updates
-                            .iter()
-                            .any(|update| update.bytes == updates)
-                        {
-                            break;
-                        }
-                        wake.await;
-                    }
-                    self.service.compare().unwrap();
+                    self.compare_update(updates).await;
                     received();
                 }
                 self.compare_until(other, || {
@@ -198,6 +183,25 @@ impl Fixture {
             })
             .await;
         assert!(settled, "The peers did not agree.");
+    }
+
+    async fn compare_update(&self, updates: &[u8]) {
+        loop {
+            let wake = self.service.wake.notified();
+            if self
+                .service
+                .sessions
+                .lock()
+                .unwrap()
+                .incoming_updates
+                .iter()
+                .any(|update| update.bytes == updates)
+            {
+                break;
+            }
+            wake.await;
+        }
+        self.service.compare().unwrap();
     }
 
     async fn compare_until(&self, other: &Self, done: impl Fn() -> bool) {
@@ -1012,6 +1016,196 @@ fn update_frame(bytes: &[u8]) -> PeerFrame {
         offset: 0,
         total_len: bytes.len(),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_share_a_quest_with_an_old_copy_in_the_same_update() {
+    use crate::services::db::{try_open_db_at_path, Migrations};
+    use diesel::{sql_types::Text, Connection, RunQueryDsl, SqliteConnection};
+    use diesel_migrations::MigrationHarness;
+
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    for (dir, space, title) in [
+        (&dirs[0], "2", "Current title"),
+        (&dirs[1], "1", "Old title"),
+    ] {
+        let path = dir.path().join("fini.db");
+        let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+        let migrations = conn.pending_migrations(Migrations::new(&path)).unwrap();
+        let index = migrations
+            .iter()
+            .position(|migration| migration.name().version().to_string() == "00000000000032")
+            .unwrap();
+        conn.run_migrations(&migrations[..index]).unwrap();
+        diesel::sql_query("INSERT INTO quests (id, space_id, title) VALUES ('old-quest', ?, ?)")
+            .bind::<Text, _>(space)
+            .bind::<Text, _>(title)
+            .execute(&mut conn)
+            .unwrap();
+        conn.run_migration(&*migrations[index]).unwrap();
+    }
+    let old_path = dirs[0].path().join("spaces/1/snapshot.bin");
+    let copy = loro::LoroDoc::new();
+    copy.import(&std::fs::read(dirs[1].path().join("spaces/1/snapshot.bin")).unwrap())
+        .unwrap();
+    copy.get_map("quests")
+        .ensure_mergeable_map("old-quest")
+        .unwrap()
+        .insert("deleted_at", "2025-01-04T00:00:00Z")
+        .unwrap();
+    let old_bytes = copy.export(loro::ExportMode::Snapshot).unwrap();
+    std::fs::write(&old_path, &old_bytes).unwrap();
+
+    // The peer already opened its profile on version 33.
+    drop(try_open_db_at_path(&dirs[1].path().join("fini.db")).unwrap());
+    let [a, b] = dirs.each_ref().map(|dir| Fixture::open(dir.path()));
+    let current = a.service.quests.get("old-quest").unwrap();
+    let old = b.service.quests.get("old-quest").unwrap();
+    assert_eq!(
+        (&*current.space_id, &*current.title),
+        ("2", "Current title")
+    );
+    assert_eq!((&*old.space_id, &*old.title), ("1", "Old title"));
+    assert!(a.service.docs.list_quests("1").unwrap().is_empty());
+    let archive = std::fs::read_dir(&a.app_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("old-spaces/1/snapshot.bin"))
+        .find(|path| path.is_file())
+        .unwrap();
+    assert_eq!(std::fs::read(&archive).unwrap(), old_bytes);
+    for (fixture, other) in [(&a, &b), (&b, &a)] {
+        let peer = fixture.peer(
+            &other.service.identity.device_id,
+            &other.service.identity.endpoint_id,
+        );
+        fixture.pin(&peer);
+        fixture
+            .service
+            .mappings
+            .start(peer.device_id, &["1".into()])
+            .unwrap();
+    }
+    let private = a.service.docs.version_vector("2").unwrap();
+    let mut quest = new_quest("shared-quest");
+    b.service.docs.create_quest("1", &quest).unwrap();
+    let (vector, bytes) = b.service.docs.export_peer_updates("1", &[]).unwrap();
+    let mut data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let quests = data[3].as_array().unwrap();
+    assert_eq!(quests.len(), 2);
+    assert!(quests.iter().any(|quest| quest[1] == "v32/1/old-quest"));
+    assert!(quests.iter().any(|entry| entry[0] == quest.id));
+
+    let peer = a.peer(
+        &b.service.identity.device_id,
+        &b.service.identity.endpoint_id,
+    );
+    let saved = a.app_dir.join("old-snapshot.bin");
+    std::fs::rename(&archive, &saved).unwrap();
+    let without_old_copy = a.service.docs.import_peer_updates("1", &bytes, &peer);
+    std::fs::rename(&saved, &archive).unwrap();
+    assert!(without_old_copy.unwrap().is_err());
+    let entry = data[3]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry[0] == "old-quest")
+        .unwrap();
+    entry[1] = Uuid::new_v4().to_string().into();
+    let wrong_number = serde_json::to_vec(&data).unwrap();
+    assert!(a
+        .service
+        .docs
+        .import_peer_updates("1", &wrong_number, &peer)
+        .unwrap()
+        .is_err());
+    let wrong_peer = a.peer(peer.device_id, "wrong-key");
+    assert!(a
+        .service
+        .docs
+        .import_peer_updates("1", &bytes, &wrong_peer)
+        .unwrap()
+        .is_err());
+    assert!(a.service.docs.list_quests("1").unwrap().is_empty());
+
+    assert!(
+        a.in_session(&b, Some((&vector, &bytes, &|| {})), async {
+            a.compare_update(&bytes).await;
+        })
+        .await,
+        "The peer did not receive the update."
+    );
+    assert_eq!(a.service.docs.list_quests("1").unwrap(), [quest.clone()]);
+
+    quest.title = "Shared quest edit".into();
+    a.service.docs.update_quest("1", &quest).unwrap();
+    let (vector, bytes) = a.service.docs.export_peer_updates("1", &[]).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(data[3].as_array().unwrap().len(), 1);
+    assert_eq!(data[3][0][0], quest.id);
+    assert!(
+        b.in_session(&a, Some((&vector, &bytes, &|| {})), async {
+            b.compare_update(&bytes).await;
+        })
+        .await
+    );
+    assert_eq!(b.service.quests.get(&quest.id).unwrap(), quest);
+
+    // The next update has no other quest snapshots. Its removal and name must apply.
+    quest.deleted_at = Some("2000-01-01T00:00:00Z".into());
+    b.service.docs.update_quest("1", &quest).unwrap();
+    assert_eq!(b.service.quests.purge().unwrap(), [quest.id.clone()]);
+    let mut space = b.service.docs.space("1").unwrap();
+    space.name = "Shared space name".into();
+    b.service.docs.update_space(&space).unwrap();
+    let (vector, bytes) = b.service.docs.export_peer_updates("1", &[]).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(data[3].as_array().unwrap().len(), 1);
+    assert_eq!(data[3][0][1], "v32/1/old-quest");
+    assert_eq!(data[4].as_array().unwrap().len(), 1);
+    assert_eq!(data[4][0][0], quest.id);
+    assert!(
+        a.in_session(&b, Some((&vector, &bytes, &|| {})), async {
+            a.compare_update(&bytes).await;
+        })
+        .await
+    );
+    assert!(a.service.docs.list_quests("1").unwrap().is_empty());
+    assert_eq!(a.service.docs.space("1").unwrap().name, space.name);
+
+    // The removal is now known. A name change still applies without new quest data.
+    space.name = "New shared space name".into();
+    b.service.docs.update_space(&space).unwrap();
+    let (vector, bytes) = b.service.docs.export_peer_updates("1", &[]).unwrap();
+    assert!(
+        a.in_session(&b, Some((&vector, &bytes, &|| {})), async {
+            a.compare_update(&bytes).await;
+        })
+        .await
+    );
+    drop(a);
+    let a = Fixture::open(dirs[0].path());
+    assert_eq!(a.service.docs.space("1").unwrap().name, space.name);
+    assert!(a.service.docs.list_quests("1").unwrap().is_empty());
+    let db = a.service.spaces.local_data();
+    let removals = db.read(|db| db.list_quest_removals("1")).unwrap();
+    assert_eq!(
+        removals,
+        b.service
+            .spaces
+            .local_data()
+            .read(|db| db.list_quest_removals("1"))
+            .unwrap()
+    );
+    assert_eq!(removals.len(), 1);
+    assert_eq!(removals[0].0, quest.id);
+    assert!(db
+        .read(|db| db.find_setting("quest.removed.old-quest"))
+        .unwrap()
+        .is_none());
+    assert_eq!(a.service.quests.get(&current.id).unwrap(), current);
+    assert_eq!(b.service.quests.get(&old.id).unwrap(), old);
+    assert_eq!(a.service.docs.version_vector("2").unwrap(), private);
+    assert_eq!(std::fs::read(archive).unwrap(), old_bytes);
 }
 
 #[tokio::test(flavor = "multi_thread")]

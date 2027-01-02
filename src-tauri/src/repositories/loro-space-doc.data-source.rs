@@ -17,6 +17,7 @@ use super::space_doc_data_source::{QuestDevice, SpacePeer};
 use super::{DbDataSource, DbSession, LocalWrite, SpaceDocDataSource, SpaceLoadState, SpaceStatus};
 use crate::models::quest::{energy_name, parse_energy_name, parse_priority_name, priority_name};
 use crate::models::{ChannelKind, Quest, QuestOccurrence, Space};
+use crate::services::db::space_docs_import::QuestDocsImport;
 
 type VersionVectors = BTreeMap<String, BTreeMap<u64, i32>>;
 type QuestVector = (String, String, BTreeMap<u64, i32>);
@@ -160,7 +161,7 @@ impl LoroSpaceDocDataSource {
         Ok(())
     }
 
-    pub(super) fn is_id(id: &str) -> bool {
+    pub(crate) fn is_id(id: &str) -> bool {
         let mut parts = Path::new(id).components();
         !id.contains(['/', '\\', ':', '\0'])
             && matches!(parts.next(), Some(Component::Normal(_)))
@@ -949,6 +950,8 @@ impl LoroSpaceDocDataSource {
                 .map(|(id, space, number, _)| (id, (space, number)))
                 .collect();
             let mut current_quests = Vec::new();
+            let mut old_spaces = None;
+            let mut old_quests = BTreeMap::new();
             for (id, number, native) in quests {
                 if db.quest_is_removed(&id, space)? {
                     continue;
@@ -956,6 +959,27 @@ impl LoroSpaceDocDataSource {
                 let owner = db.find_setting(&Self::quest_device_key(&id))?;
                 let first_share = db.find_setting(&Self::quest_device_number_key(&id))?;
                 if let Some((placed_space, placed_number)) = placements.get(&id) {
+                    if peer.is_some()
+                        && placed_space != space
+                        && number == Self::migration_quest_number(space, &id)
+                        && old_spaces
+                            .get_or_insert_with(|| {
+                                self.root.parent().and_then(QuestDocsImport::old_spaces)
+                            })
+                            .as_ref()
+                            .is_some_and(|folder| {
+                                QuestDocsImport::old_copy_is_deleted(
+                                    folder,
+                                    &mut old_quests,
+                                    space,
+                                    placed_space,
+                                    &id,
+                                )
+                            })
+                    {
+                        // Ignore only the old copy. Do not create a removal mark.
+                        continue;
+                    }
                     let peer_number = Self::quest_device_number(space, &number)?;
                     if placed_space != space
                         || placed_number != &number

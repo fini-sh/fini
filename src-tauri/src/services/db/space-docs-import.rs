@@ -668,7 +668,7 @@ pub(super) struct QuestDocsRecord {
     quests_sha256: String,
 }
 
-pub(super) struct QuestDocsImport<'a> {
+pub(crate) struct QuestDocsImport<'a> {
     db_path: &'a Path,
     data_dir: &'a Path,
 }
@@ -854,6 +854,81 @@ impl<'a> QuestDocsImport<'a> {
         self.data_dir.join(".fini-migration-33.json")
     }
 
+    fn is_folder_name(name: &str) -> bool {
+        name.strip_prefix(Self::FOLDER).is_some_and(|name| {
+            !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+    }
+
+    pub(crate) fn old_spaces(data_dir: &Path) -> Option<PathBuf> {
+        let mut old_spaces = None;
+        for entry in fs::read_dir(data_dir).ok()? {
+            let entry = entry.ok()?;
+            if !entry.file_name().to_str().is_some_and(Self::is_folder_name) {
+                continue;
+            }
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let folder = entry.path();
+            let old = folder.join("old-spaces");
+            if !Self::folder_exists(&old).ok()?
+                || Self::folder_exists(&folder.join("spaces")).ok()?
+                || Self::folder_exists(&folder.join("quests")).ok()?
+            {
+                continue;
+            }
+            if old_spaces.replace(old).is_some() {
+                return None;
+            }
+        }
+        old_spaces
+    }
+
+    pub(crate) fn old_copy_is_deleted<'b>(
+        old_spaces: &Path,
+        old_quests: &mut BTreeMap<&'b str, BTreeMap<String, Quest>>,
+        space: &'b str,
+        kept_space: &'b str,
+        id: &str,
+    ) -> bool {
+        let old = old_quests
+            .entry(space)
+            .or_insert_with(|| Self::read_old_quests(old_spaces, space).unwrap_or_default());
+        if !old.get(id).is_some_and(|quest| {
+            quest.moved_to.is_none()
+                && quest
+                    .deleted_at
+                    .as_deref()
+                    .is_some_and(|date| crate::models::quest::parse_utc_timestamp(date).is_some())
+        }) {
+            return false;
+        }
+        let kept = old_quests
+            .entry(kept_space)
+            .or_insert_with(|| Self::read_old_quests(old_spaces, kept_space).unwrap_or_default());
+        kept.get(id)
+            .is_some_and(|quest| quest.deleted_at.is_none() && quest.moved_to.is_none())
+    }
+
+    fn read_old_quests(old_spaces: &Path, space: &str) -> Option<BTreeMap<String, Quest>> {
+        if !LoroSpaceDocDataSource::is_id(space) {
+            return None;
+        }
+        let folder = old_spaces.join(space);
+        if !Self::folder_exists(&folder).ok()? {
+            return None;
+        }
+        let doc = Self::read_doc(&folder).ok()?;
+        let (_, quests, _) = Archive::read_space_doc(space, &doc).ok()?;
+        Some(
+            quests
+                .into_iter()
+                .map(|quest| (quest.id.clone(), quest))
+                .collect(),
+        )
+    }
+
     fn read_record(&self) -> Result<Option<QuestDocsRecord>, String> {
         let path = self.record_path();
         match fs::symlink_metadata(&path) {
@@ -871,12 +946,7 @@ impl<'a> QuestDocsImport<'a> {
                     .db_path
                     .canonicalize()
                     .map_err(|error| error.to_string())?
-            || !record
-                .folder
-                .strip_prefix(Self::FOLDER)
-                .is_some_and(|name| {
-                    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                })
+            || !Self::is_folder_name(&record.folder)
         {
             return Err("The migration record does not identify this database.".into());
         }
@@ -986,7 +1056,8 @@ impl<'a> QuestDocsImport<'a> {
             quests.extend(space_quests);
             marks.extend(days.into_iter().map(|day| (space.id.clone(), day)));
         }
-        let selected = Archive::select_quests(&quests, &marks)?;
+        // File publication keeps the old space documents, with all values and marks.
+        let selected = Archive::select_quests(&quests, &marks, true)?;
         let mut placements = BTreeMap::new();
         for quest in &selected {
             source.create_quest(&quest.space_id, quest)?;

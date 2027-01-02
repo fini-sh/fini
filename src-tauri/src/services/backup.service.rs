@@ -422,7 +422,7 @@ pub fn compare_import(
     mappings: &[BackupSpaceMappingInput],
 ) -> Result<BackupImportPreflight, String> {
     let archive = open_zip(path)?;
-    let selected = Archive::select_quests(&archive.quests, &archive.marks)?;
+    let selected = Archive::select_quests(&archive.quests, &archive.marks, false)?;
     let (required, conflicts) = spaces.local_data().read(|db_session| {
         let local = spaces.list_in(db_session)?;
         let map = space_map(&local, &archive.spaces, mappings)?;
@@ -489,7 +489,7 @@ pub(crate) fn import_backup_data(
     resolutions: &[BackupConflictResolutionInput],
 ) -> Result<(BackupImportResult, Vec<String>, Vec<NotificationSnooze>), String> {
     let archive = open_zip(path)?;
-    let selected = Archive::select_quests(&archive.quests, &archive.marks)?;
+    let selected = Archive::select_quests(&archive.quests, &archive.marks, false)?;
     // Use one `DbSession` for the two repositories and all import writes.
     spaces.local_data().write_transaction(|db_session| {
         restore_backup(
@@ -852,6 +852,7 @@ impl Archive {
     pub(super) fn select_quests(
         quests: &[Quest],
         marks: &[(String, QuestOccurrence)],
+        keep_old_spaces: bool,
     ) -> Result<Vec<Quest>, String> {
         let mut copies = BTreeMap::<&str, Vec<&Quest>>::new();
         for quest in quests {
@@ -862,15 +863,17 @@ impl Archive {
             .filter_map(|q| q.moved_to.as_deref())
             .collect();
         let mut occurrences = BTreeMap::<(&str, &str), BTreeMap<_, _>>::new();
-        for (space, mark) in marks {
-            if copies
-                .get(mark.quest_id.as_str())
-                .is_some_and(|group| group.len() > 1)
-            {
-                occurrences
-                    .entry((&mark.quest_id, space))
-                    .or_default()
-                    .insert(&mark.period_key, mark);
+        if !keep_old_spaces {
+            for (space, mark) in marks {
+                if copies
+                    .get(mark.quest_id.as_str())
+                    .is_some_and(|group| group.len() > 1)
+                {
+                    occurrences
+                        .entry((&mark.quest_id, space))
+                        .or_default()
+                        .insert(&mark.period_key, mark);
+                }
             }
         }
         let mut selected = Vec::with_capacity(copies.len());
@@ -902,7 +905,9 @@ impl Archive {
                 {
                     return Err(error("The deletion time is not valid."));
                 }
-                // The old writer only set the deletion time when it retired a quest.
+                if keep_old_spaces {
+                    continue;
+                }
                 let mut previous = old.clone();
                 previous.space_id.clone_from(&quest.space_id);
                 previous.deleted_at = None;

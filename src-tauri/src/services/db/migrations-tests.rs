@@ -1305,6 +1305,15 @@ fn migration_33_keeps_changed_source_and_output_files() {
 
 #[test]
 fn migration_33_keeps_one_live_quest_with_matching_occurrences() {
+    check_migration_33_with_one_live_quest(false);
+}
+
+#[test]
+fn migration_33_keeps_one_live_quest_and_saves_the_old_space() {
+    check_migration_33_with_one_live_quest(true);
+}
+
+fn check_migration_33_with_one_live_quest(change_old_values: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fini.db");
     let mut conn = open_prior_db(&path, "00000000000031");
@@ -1328,11 +1337,21 @@ fn migration_33_keeps_one_live_quest_with_matching_occurrences() {
         .unwrap()
         .insert("deleted_at", "2025-01-04T00:00:00Z")
         .unwrap();
+    if change_old_values {
+        doc.get_map("quests")
+            .ensure_mergeable_map("quest")
+            .unwrap()
+            .insert("title", "Old title")
+            .unwrap();
+        doc.get_map("occurrences")
+            .ensure_mergeable_map("quest/2025-01-03")
+            .unwrap()
+            .insert("title", "Old occurrence title")
+            .unwrap();
+    }
     let second_bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
     let unsafe_copies = [
-        ("quests", "quest", "title", "A different quest edit"),
         ("quests", "quest", "deleted_at", "Not a date"),
-        ("occurrences", "quest/2025-01-03", "title", "A change"),
         ("quests", "quest", "moved_to", "another-quest"),
     ];
     for (map, id, key, value) in unsafe_copies {
@@ -1369,6 +1388,11 @@ fn migration_33_keeps_one_live_quest_with_matching_occurrences() {
     assert_eq!(marks.len(), 1);
     assert_eq!(marks[0].status.as_deref(), Some("completed"));
     assert_eq!(docs.list_occurrences("1").unwrap(), marks);
+    let quests = docs.list_quests("1").unwrap();
+    assert_eq!(quests.len(), 1);
+    assert_eq!(quests[0].title, "Current title");
+    assert!(docs.list_quests("2").unwrap().is_empty());
+    assert!(docs.list_occurrences("2").unwrap().is_empty());
     let archive = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().path().join("old-spaces"))
