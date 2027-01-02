@@ -170,6 +170,13 @@ the SQLite write transaction. It checks quest IDs, quest numbers, and current
 placement. An accepted update commits its snapshots, placements, metadata,
 and removal changes together. Comparing current state needs no move replay.
 
+For a quest number from migration 33, a mapped peer can still send a copy
+from the old space. Fini ignores that copy only if the saved space files
+show it was deleted there and kept in the quest's current space. It does
+not send the kept quest to the old space or add a removal mark for the copy.
+Other valid quest updates, removals, and space metadata can still apply.
+Without those saved records, the normal placement check still applies.
+
 A receiver accepts a removal only if it has a share record for that quest ID,
 space ID, and quest number. An unseen removal creates neither a share record
 nor a removal mark. It does not block unrelated quest edits in the payload.
@@ -225,8 +232,10 @@ counts, not UI list counts. A version 6 archive cannot repeat a quest ID.
 
 Import also accepts formats 3, 4, and 5 through the earlier readers. It does
 not run live database migrations on an archive. Other versions are rejected.
-If an older archive has the same quest ID in two spaces, import uses the
-[quest document conversion rule](#cutover). It does not change the archive.
+If an older archive has the same quest ID in two spaces, import requires one
+live record, valid deletion times on the other records, and no quest move
+record that uses the ID. The quest values and occurrence marks must agree.
+Import does not change the archive.
 Validation rejects unsafe or duplicate ZIP entries, missing or undeclared
 files, invalid snapshots, and incorrect counts or references. Inspection uses
 isolated documents and does not open the live database.
@@ -244,6 +253,9 @@ This mapping does not combine local spaces.
 
 Quest and occurrence conflicts have separate local-or-backup choices. Import
 keeps moved-away records and rejects restoration of a moved source ID.
+When a mapped quest has no local record, the comparison and import both
+reject its ID if the quest document conversion made that ID unavailable.
+The CLI option `--force` does not override this check.
 
 Import writes values as new document edits through repositories, so imported
 changes can sync. It does not replace live documents with archived snapshots.
@@ -282,12 +294,20 @@ backups use their own reader. A downgrade after cutover is not supported.
 The quest document conversion separates quest content from each old space
 document and keeps the old files. It keeps quest IDs, current values,
 occurrence keys, and device references. It does not copy native edit history.
-If old spaces contain the same quest ID, use its only live copy when the
-other copies have a valid deletion time and their quest values and occurrence
-marks agree. A quest move record for that ID prevents selection. Two live
-records do not identify one current space, even when their values agree. If
-the rule cannot select one copy, stop before changing source data. The
-conversion uses the existing [migration history](../db.md#migration-33).
+If old spaces contain the same quest ID, use its only live record when the
+other records have valid deletion times. The old backup writer could update
+the current space and set a deletion time in the old space without making
+their values or marks the same. The conversion keeps the old space files
+unchanged and uses only the live space's values and marks in current storage.
+A quest move record for that ID prevents selection. If exactly two live
+records have the same ID and no move uses it, the conversion keeps both.
+It gives each quest a new ID and puts it in a new space with no sync mappings.
+There is one new space for each source space with these quests. Each quest
+keeps the values and occurrence marks from its source space. The old ID
+becomes unavailable, and the conversion does not assign its device references
+to either new quest. If neither rule can resolve the records, the conversion
+stops before changing source data. The conversion uses the existing
+[migration history](../db.md#migration-33).
 
 Interrupted installation or migration requires a durable ownership record for
 that database and migration. New installations retain the original space seed

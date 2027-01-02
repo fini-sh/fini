@@ -120,12 +120,14 @@ pub async fn quest_set_focus(
 pub async fn quest_update(
     quests: State<'_, Arc<QuestRepository>>,
     space_sync: SpaceSync<'_>,
+    bus: State<'_, Arc<EventBus>>,
     id: String,
     input: UpdateQuestCommandInput,
     space_id: Option<String>,
 ) -> Result<Quest, String> {
     let quests = quests.inner().clone();
     let space_sync = space_sync.inner().clone();
+    let bus = bus.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(source) = &space_id {
             quests.scoped(std::slice::from_ref(source))?.get(&id)?;
@@ -144,6 +146,14 @@ pub async fn quest_update(
         space_sync.update_local_selected(&ids, || {
             let change =
                 quests.update(&id, input.into_patch(), scope, period_key.as_deref(), None)?;
+            // A reminder can change without a change to the quest doc.
+            if change.due_reminder_only {
+                bus.publish(crate::models::Event::QuestSourceUpdated {
+                    quest_id: id,
+                    space_ids: vec![change.quest.space_id.clone()],
+                    notification_order: Some(bus.create_notification_order()),
+                });
+            }
             Ok(change.quest)
         })
     })
@@ -762,6 +772,45 @@ mod tests {
             updated.repeat_rule.as_deref(),
             Some(r#"{"preset":"weekly"}"#)
         );
+    }
+
+    #[test]
+    fn saving_the_same_due_restores_only_its_reminder() {
+        use crate::repositories::LocalWrite;
+
+        let f = Fixture::new();
+        let due = "2099-01-02";
+        let first = f.create_quest("Pack", 2, "2026-04-06T10:00:00Z", Some(due), None);
+        let second = f.create_quest("Check", 2, "2026-04-06T10:00:00Z", Some(due), None);
+        let reminders = ReminderRepository::new(f.db.clone(), f.docs.clone());
+        for id in [&first.id, &second.id] {
+            f.db.write_transaction(|db| {
+                db.write(LocalWrite::Setting(
+                    ReminderRepository::due_reminder_key(id),
+                    "1".into(),
+                ))
+            })
+            .unwrap();
+            assert!(reminders.update_due_reminder(id).unwrap().is_none());
+        }
+
+        let before = f.update_description(&first.id, "Pack the bag", EditScope::All);
+        assert!(reminders.update_due_reminder(&first.id).unwrap().is_none());
+
+        let input: UpdateQuestCommandInput = serde_json::from_value(serde_json::json!({
+            "due": due,
+            "due_time": null,
+            "repeat_rule": null,
+        }))
+        .unwrap();
+        let change = f
+            .quests
+            .update(&first.id, input.into_patch(), EditScope::All, None, None)
+            .unwrap();
+        assert!(change.due_reminder_only);
+        assert_eq!(f.quests.get(&first.id).unwrap(), before);
+        assert!(reminders.update_due_reminder(&first.id).unwrap().is_some());
+        assert!(reminders.update_due_reminder(&second.id).unwrap().is_none());
     }
 
     #[test]

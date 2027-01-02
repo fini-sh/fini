@@ -449,6 +449,9 @@ impl DbSession for DieselSession<'_> {
                 .do_update()
                 .set(settings::value.eq(&value))
                 .execute(self.conn),
+            LocalWrite::DeleteSetting(key) => {
+                diesel::delete(settings::table.find(key)).execute(self.conn)
+            }
             LocalWrite::Snooze(row) => diesel::insert_into(notification_snoozes::table)
                 .values((
                     notification_snoozes::reminder_id.eq(&row.reminder_id),

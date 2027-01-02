@@ -422,7 +422,7 @@ pub fn compare_import(
     mappings: &[BackupSpaceMappingInput],
 ) -> Result<BackupImportPreflight, String> {
     let archive = open_zip(path)?;
-    let selected = Archive::select_quests(&archive.quests, &archive.marks)?;
+    let selected = Archive::select_quests(&archive.quests, &archive.marks, false)?;
     let (required, conflicts) = spaces.local_data().read(|db_session| {
         let local = spaces.list_in(db_session)?;
         let map = space_map(&local, &archive.spaces, mappings)?;
@@ -489,7 +489,7 @@ pub(crate) fn import_backup_data(
     resolutions: &[BackupConflictResolutionInput],
 ) -> Result<(BackupImportResult, Vec<String>, Vec<NotificationSnooze>), String> {
     let archive = open_zip(path)?;
-    let selected = Archive::select_quests(&archive.quests, &archive.marks)?;
+    let selected = Archive::select_quests(&archive.quests, &archive.marks, false)?;
     // Use one `DbSession` for the two repositories and all import writes.
     spaces.local_data().write_transaction(|db_session| {
         restore_backup(
@@ -852,6 +852,7 @@ impl Archive {
     pub(super) fn select_quests(
         quests: &[Quest],
         marks: &[(String, QuestOccurrence)],
+        keep_old_spaces: bool,
     ) -> Result<Vec<Quest>, String> {
         let mut copies = BTreeMap::<&str, Vec<&Quest>>::new();
         for quest in quests {
@@ -862,15 +863,17 @@ impl Archive {
             .filter_map(|q| q.moved_to.as_deref())
             .collect();
         let mut occurrences = BTreeMap::<(&str, &str), BTreeMap<_, _>>::new();
-        for (space, mark) in marks {
-            if copies
-                .get(mark.quest_id.as_str())
-                .is_some_and(|group| group.len() > 1)
-            {
-                occurrences
-                    .entry((&mark.quest_id, space))
-                    .or_default()
-                    .insert(&mark.period_key, mark);
+        if !keep_old_spaces {
+            for (space, mark) in marks {
+                if copies
+                    .get(mark.quest_id.as_str())
+                    .is_some_and(|group| group.len() > 1)
+                {
+                    occurrences
+                        .entry((&mark.quest_id, space))
+                        .or_default()
+                        .insert(&mark.period_key, mark);
+                }
             }
         }
         let mut selected = Vec::with_capacity(copies.len());
@@ -902,7 +905,9 @@ impl Archive {
                 {
                     return Err(error("The deletion time is not valid."));
                 }
-                // The old writer only set the deletion time when it retired a quest.
+                if keep_old_spaces {
+                    continue;
+                }
                 let mut previous = old.clone();
                 previous.space_id.clone_from(&quest.space_id);
                 previous.deleted_at = None;
@@ -1240,6 +1245,8 @@ fn list_conflicts(
                     backup: serde_json::to_value(backup).map_err(|error| error.to_string())?,
                 });
             }
+        } else if LoroSpaceDocDataSource::quest_id_is_unavailable(db_session, &backup.id)? {
+            return Err("Fini already has this quest.".into());
         }
     }
     for (space, backup) in &archive.marks {
@@ -1409,6 +1416,65 @@ mod tests {
                 assert_eq!(preflight.conflicts[0].entity_type, "quest");
             }
         }
+    }
+
+    #[test]
+    fn backup_rejects_unavailable_quest_id() {
+        let source = ArchiveFolder::new("unavailable-id-source-test").unwrap();
+        let target = ArchiveFolder::new("unavailable-id-target-test").unwrap();
+        let repositories = |folder: &ArchiveFolder| {
+            let docs = Arc::new(LoroSpaceDocDataSource::new(&folder.0).unwrap());
+            let db = Arc::new(DieselDbDataSource::new(DbPool::open_for_test(
+                &folder.0.join("fini.db"),
+            )));
+            (
+                SpaceRepository::new(docs.clone(), db.clone()),
+                QuestRepository::new(docs, db),
+            )
+        };
+        let (source_spaces, source_quests) = repositories(&source);
+        let quest = source_quests
+            .create(serde_json::from_str(r#"{"space_id":"1","title":"Backup quest"}"#).unwrap())
+            .unwrap();
+        let path = source.0.join("backup.zip");
+        export_backup(&source_spaces, &path, &["1".into()]).unwrap();
+        let bytes = fs::read(&path).unwrap();
+
+        let (spaces, quests) = repositories(&target);
+        let local = quests
+            .create(serde_json::from_str(r#"{"space_id":"1","title":"Local quest"}"#).unwrap())
+            .unwrap();
+        let key = LoroSpaceDocDataSource::old_quest_key(&quest.id);
+        assert!(compare_import(&spaces, &quests, &path, &[])
+            .unwrap()
+            .conflicts
+            .is_empty());
+        spaces
+            .local_data()
+            .write_transaction(|db| db.write(LocalWrite::Setting(key.clone(), "1".into())))
+            .unwrap();
+
+        let result = compare_import(&spaces, &quests, &path, &[]);
+        let error = "Fini already has this quest.";
+        assert_eq!(
+            import_backup(&spaces, &quests, &path, &[], &[]).unwrap_err(),
+            error
+        );
+        assert_eq!(
+            import_cli(&spaces, &quests, &path, true).unwrap_err(),
+            error
+        );
+        assert_eq!(quests.get(&local.id).unwrap(), local);
+        assert!(quests.find_stored_record(&quest.id).unwrap().is_none());
+        assert_eq!(
+            spaces
+                .local_data()
+                .read(|db| db.find_setting(&key))
+                .unwrap(),
+            Some("1".into())
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(result.err().as_deref(), Some(error));
     }
 
     #[test]
