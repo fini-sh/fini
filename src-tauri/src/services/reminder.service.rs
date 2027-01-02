@@ -399,7 +399,7 @@ impl ReminderService {
         }
     }
 
-    pub fn update_due_reminder(&self, quest_id: &str) -> Result<Reminder, String> {
+    pub fn update_due_reminder(&self, quest_id: &str) -> Result<Option<Reminder>, String> {
         self.quests.get(quest_id)?;
         self.reminders.update_due_reminder(quest_id)
     }
@@ -538,7 +538,9 @@ impl ReminderService {
     ) -> Result<Option<(Reminder, Quest, crate::models::Space)>, String> {
         let reminder = self.reminders.get(id)?;
         let Some(stored) = self.docs.get_quest(&reminder.quest_id)? else {
-            self.delete_quest_reminders(&reminder.quest_id)?;
+            if !self.reminders.quest_id_is_unavailable(&reminder.quest_id)? {
+                self.delete_quest_reminders(&reminder.quest_id)?;
+            }
             return Ok(None);
         };
         if stored.deleted_at.is_some() {
@@ -676,6 +678,10 @@ impl ReminderService {
         for reminder in captured.iter().chain(&rows) {
             self.cancel_scheduled(app, reminder);
             ids.insert(reminder.id.clone());
+        }
+        // Keep the original reminder and snooze rows when no copy can use them.
+        if self.reminders.quest_id_is_unavailable(quest_id)? {
+            return Ok(());
         }
         let mut conn = self.pool.connection();
         for id in ids {
@@ -1523,7 +1529,11 @@ mod tests {
         }
 
         fn snooze(&self, quest: &Quest, fire_at: &str) -> NotificationSnooze {
-            let reminder = self.reminders.update_due_reminder(&quest.id).unwrap();
+            let reminder = self
+                .reminders
+                .update_due_reminder(&quest.id)
+                .unwrap()
+                .unwrap();
             let row = NotificationSnooze {
                 reminder_id: reminder.id,
                 fire_at_utc: fire_at.to_string(),
@@ -1755,7 +1765,11 @@ mod tests {
         assert!(target.accepted(&quest.id, None).is_empty());
         assert!(target.db.read(|db| db.list_snoozes()).unwrap().is_empty());
 
-        let reminder = target.reminders.update_due_reminder(&quest.id).unwrap();
+        let reminder = target
+            .reminders
+            .update_due_reminder(&quest.id)
+            .unwrap()
+            .unwrap();
         target
             .service
             .snooze_notification(&bus, &reminder.id, 30, |_, _, _| {

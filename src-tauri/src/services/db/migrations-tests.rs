@@ -1411,12 +1411,23 @@ fn check_migration_33_with_one_live_quest(change_old_values: bool) {
 }
 
 #[test]
-fn migration_33_does_not_replace_two_copies_with_one_quest() {
+fn migration_33_keeps_two_live_quests_in_unmapped_spaces() {
+    use crate::models::ChannelKind;
+    use crate::repositories::space_doc_data_source::SpacePeer;
+    use crate::repositories::{DbDataSource, DieselDbDataSource, ReminderRepository};
+    use std::sync::Arc;
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fini.db");
     let mut conn = open_prior_db(&path, "00000000000031");
     conn.batch_execute(
-        "INSERT INTO quests (id, space_id, title) VALUES ('quest', '1', 'First title');",
+        "INSERT INTO quests (id, space_id, title) VALUES ('quest', '1', 'First title');
+         INSERT INTO paired_devices (peer_device_id, display_name, paired_at, endpoint_id)
+            VALUES ('peer', 'Peer', '2025-01-01T00:00:00Z', 'peer-key');
+         INSERT INTO pair_space_mappings (peer_device_id, space_id, enabled_at, last_synced_at)
+            VALUES ('peer', '1', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+         INSERT INTO channels (device_id, channel_kind, enabled, configured_at)
+            VALUES ('peer', 'network', 1, '2025-01-01T00:00:00Z');",
     )
     .unwrap();
     conn.run_pending_migrations(super::Migrations::new(&path).through_space_docs())
@@ -1435,15 +1446,131 @@ fn migration_33_does_not_replace_two_copies_with_one_quest() {
         .unwrap();
     let second_bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
     std::fs::write(&second, &second_bytes).unwrap();
-    let error = try_open_db_at_path(&path).err().unwrap();
-    assert!(
-        error.contains("More than one space contains quest quest"),
-        "{error}"
+    let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+    let import = super::space_docs_import::QuestDocsImport::new(&path);
+    let record = conn
+        .write_transaction(|conn| import.write_record(conn))
+        .unwrap();
+    let stage = dir.path().join(&record.folder);
+    let ids = |path| {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let staged_ids = ids(stage.join("quests"));
+    use crate::schema::settings;
+    let key = LoroSpaceDocDataSource::old_quest_key("quest");
+    diesel::insert_into(settings::table)
+        .values((settings::key.eq(&key), settings::value.eq("1")))
+        .execute(&mut conn)
+        .unwrap();
+    assert!(import.write(&mut conn).unwrap_err().contains("UNIQUE"));
+    assert_eq!(
+        conn.applied_migrations()
+            .unwrap()
+            .into_iter()
+            .max()
+            .unwrap()
+            .to_string(),
+        "00000000000032"
     );
-    assert_eq!(std::fs::read(first).unwrap(), first_bytes);
-    assert_eq!(std::fs::read(second).unwrap(), second_bytes);
-    assert!(!dir.path().join("quests").exists());
+    assert_eq!(
+        super::space_docs_import::list_old_spaces(&mut conn)
+            .unwrap()
+            .len(),
+        3
+    );
+    diesel::delete(settings::table.find(key))
+        .execute(&mut conn)
+        .unwrap();
+    drop(conn);
+
+    let db: Arc<dyn DbDataSource> =
+        Arc::new(DieselDbDataSource::new(super::DbPool::open_for_test(&path)));
+    let docs = Arc::new(LoroSpaceDocDataSource::new(dir.path()).unwrap());
+    docs.set_local_data(db.clone());
+    let reminders = ReminderRepository::new(db.clone(), docs.clone());
+    assert!(docs.list_quests("1").unwrap().is_empty());
+    assert!(docs.list_quests("2").unwrap().is_empty());
+    let new_spaces = docs
+        .list_spaces()
+        .unwrap()
+        .into_iter()
+        .filter(|s| !["1", "2", "3"].contains(&s.id.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(new_spaces.len(), 2);
+    for space in new_spaces {
+        let rows = docs.list_quests(&space.id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_ne!(rows[0].id, "quest");
+        assert!(reminders
+            .update_due_reminder(&rows[0].id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            rows[0].title,
+            if space.name.ends_with("(1)") {
+                "First title"
+            } else {
+                assert!(space.name.ends_with("(2)"));
+                "Second title"
+            }
+        );
+    }
+    assert_eq!(
+        std::fs::read(stage.join("old-spaces/1/snapshot.bin")).unwrap(),
+        first_bytes
+    );
+    assert_eq!(
+        std::fs::read(stage.join("old-spaces/2/snapshot.bin")).unwrap(),
+        second_bytes
+    );
+    assert_eq!(ids(dir.path().join("quests")), staged_ids);
     assert!(!dir.path().join(".fini-migration-33.json").exists());
+    assert_eq!(
+        db.read(|db| db.list_mappings())
+            .unwrap()
+            .into_iter()
+            .map(|row| row.space_id)
+            .collect::<Vec<_>>(),
+        ["1"]
+    );
+
+    let peer_dir = tempfile::tempdir().unwrap();
+    let peer_path = peer_dir.path().join("fini.db");
+    let mut conn = open_prior_db(&peer_path, "00000000000031");
+    conn.batch_execute("INSERT INTO quests (id, space_id, title) VALUES ('quest', '1', 'Old copy'), ('new', '1', 'Peer quest');").unwrap();
+    drop(conn);
+    let peer_docs = LoroSpaceDocDataSource::new(peer_dir.path()).unwrap();
+    peer_docs.set_local_data(Arc::new(DieselDbDataSource::new(
+        super::DbPool::open_for_test(&peer_path),
+    )));
+    let peer = SpacePeer {
+        device_id: "peer",
+        key: "peer-key",
+        kind: ChannelKind::Network,
+        local_key: "local-key",
+    };
+    let (_, bytes) = peer_docs.export_peer_updates("1", &[]).unwrap();
+    let ids = |bytes: &[u8]| {
+        let payload: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert!(payload[4].as_array().unwrap().is_empty());
+        payload[3]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[0].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(ids(&bytes), ["new".into(), "quest".into()].into());
+    docs.import_peer_updates("1", &bytes, &peer)
+        .unwrap()
+        .unwrap();
+    assert!(docs.get_quest("quest").unwrap().is_none());
+    assert_eq!(docs.get_quest("new").unwrap().unwrap().title, "Peer quest");
+    let (_, bytes) = docs.export_peer_updates("1", &[]).unwrap();
+    assert_eq!(ids(&bytes), ["new".into()].into());
 }
 
 #[cfg(feature = "cli-plane")]

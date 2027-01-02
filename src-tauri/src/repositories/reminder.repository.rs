@@ -38,7 +38,7 @@ impl ReminderRepository {
         Ok(self.list(quest_id)?.into_iter().next())
     }
 
-    pub fn update_due_reminder(&self, quest_id: &str) -> Result<Reminder, String> {
+    pub fn update_due_reminder(&self, quest_id: &str) -> Result<Option<Reminder>, String> {
         if self.docs.get_quest(quest_id)?.is_none() {
             return Err(format!("quest {quest_id} not found"));
         }
@@ -48,13 +48,29 @@ impl ReminderRepository {
         })
     }
 
+    pub(crate) fn due_reminder_key(id: &str) -> String {
+        format!("quest.no-due-reminder.{id}")
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn quest_id_is_unavailable(&self, id: &str) -> Result<bool, String> {
+        self.db
+            .read(|db| super::LoroSpaceDocDataSource::quest_id_is_unavailable(db, id))
+    }
+
     pub(super) fn write_due_reminder(
         db: &mut dyn DbSession,
         quest_id: &str,
         rows: Vec<Reminder>,
-    ) -> Result<Reminder, String> {
+    ) -> Result<Option<Reminder>, String> {
         if let Some(row) = rows.into_iter().find(|row| row.quest_id == quest_id) {
-            return Ok(row);
+            return Ok(Some(row));
+        }
+        if db
+            .find_setting(&Self::due_reminder_key(quest_id))?
+            .is_some()
+        {
+            return Ok(None);
         }
         let row = Reminder {
             id: uuid::Uuid::new_v4().to_string(),
@@ -66,7 +82,7 @@ impl ReminderRepository {
             scheduled_notification_id: None,
         };
         db.write(LocalWrite::Reminder(row.clone()))?;
-        Ok(row)
+        Ok(Some(row))
     }
 
     pub(crate) fn fires_later(day: &Quest, reminders: &[Reminder], now: DateTime<Utc>) -> bool {

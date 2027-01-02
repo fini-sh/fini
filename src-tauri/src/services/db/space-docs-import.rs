@@ -27,7 +27,7 @@ thread_local! {
 
 use super::{DbPool, WriteTransaction, MIGRATIONS};
 use crate::models::{Quest, QuestOccurrence, Space};
-use crate::repositories::{LoroSpaceDocDataSource, SpaceDocDataSource};
+use crate::repositories::{LoroSpaceDocDataSource, ReminderRepository, SpaceDocDataSource};
 use crate::schema::{quest_occurrences, quests, settings, spaces};
 use crate::services::backup::Archive;
 
@@ -673,6 +673,194 @@ pub(crate) struct QuestDocsImport<'a> {
     data_dir: &'a Path,
 }
 
+#[derive(Default)]
+struct QuestDocsPlan {
+    spaces: Vec<Space>,
+    quests: Vec<Quest>,
+    marks: Vec<(String, QuestOccurrence)>,
+    new_spaces: BTreeMap<String, Space>,
+    old_ids: BTreeSet<String>,
+    new_ids: BTreeSet<String>,
+}
+
+impl QuestDocsPlan {
+    fn read(conn: &mut SqliteConnection, old: &Path) -> Result<Self, String> {
+        let mut plan = Self::default();
+        let rows = list_old_spaces(conn)?;
+        let ids: BTreeSet<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        for entry in fs::read_dir(old).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| ids.contains(name))
+            {
+                return Err("A space folder has no SQLite row. Fini did not change it.".into());
+            }
+        }
+        for row in rows {
+            if !LoroSpaceDocDataSource::is_id(&row.id) {
+                return Err("Invalid space ID in SQLite.".into());
+            }
+            let doc = QuestDocsImport::read_doc(&old.join(&row.id))?;
+            let (space, quests, days) = Archive::read_space_doc(&row.id, &doc)?;
+            let ids: BTreeSet<_> = quests.iter().map(|quest| &quest.id).collect();
+            if days.iter().any(|day| !ids.contains(&day.quest_id)) {
+                return Err("An occurrence has no quest in its space.".into());
+            }
+            plan.marks
+                .extend(days.into_iter().map(|day| (space.id.clone(), day)));
+            plan.spaces.push(space);
+            plan.quests.extend(quests);
+        }
+        plan.quests.sort_unstable_by(|left, right| {
+            (&left.id, &left.space_id).cmp(&(&right.id, &right.space_id))
+        });
+        plan.separate_quests(conn)?;
+        plan.quests = Archive::select_quests(&plan.quests, &plan.marks, true)?;
+        Ok(plan)
+    }
+
+    fn separate_quests(&mut self, conn: &mut SqliteConnection) -> Result<(), String> {
+        let mut groups = BTreeMap::<&str, Vec<&Quest>>::new();
+        let mut targets = BTreeSet::new();
+        for quest in &self.quests {
+            groups.entry(&quest.id).or_default().push(quest);
+            targets.extend(quest.moved_to.as_deref());
+        }
+        self.old_ids = groups
+            .iter()
+            .filter(|(id, group)| {
+                group.len() == 2
+                    && !targets.contains(**id)
+                    && group
+                        .iter()
+                        .all(|quest| quest.deleted_at.is_none() && quest.moved_to.is_none())
+            })
+            .map(|(id, _)| (*id).to_owned())
+            .collect();
+        if self.old_ids.is_empty() {
+            return Ok(());
+        }
+        // An interrupted restore does not identify which space can share either value.
+        let mut space_ids: BTreeSet<_> = self.spaces.iter().map(|space| space.id.clone()).collect();
+        let mut quest_ids: BTreeSet<_> = groups
+            .keys()
+            .chain(targets.iter())
+            .map(|id| (*id).to_owned())
+            .collect();
+        use crate::schema::{focus_history, pair_space_mappings, reminders};
+        space_ids.extend(
+            pair_space_mappings::table
+                .select(pair_space_mappings::space_id)
+                .load::<String>(conn)
+                .map_err(|error| error.to_string())?,
+        );
+        quest_ids.extend(
+            quests::table
+                .select(quests::id)
+                .load::<String>(conn)
+                .map_err(|error| error.to_string())?,
+        );
+        quest_ids.extend(
+            reminders::table
+                .select(reminders::quest_id)
+                .load::<String>(conn)
+                .map_err(|error| error.to_string())?,
+        );
+        quest_ids.extend(
+            focus_history::table
+                .select(focus_history::quest_id)
+                .load::<String>(conn)
+                .map_err(|error| error.to_string())?,
+        );
+        let mut replacements = BTreeMap::new();
+        for quest in self
+            .quests
+            .iter_mut()
+            .filter(|quest| self.old_ids.contains(&quest.id))
+        {
+            if !LoroSpaceDocDataSource::is_id(&quest.id) {
+                return Err("Invalid quest ID in the source space.".into());
+            }
+            let space = if let Some(space) = self.new_spaces.get(&quest.space_id) {
+                space
+            } else {
+                let original = self
+                    .spaces
+                    .iter()
+                    .find(|space| space.id == quest.space_id)
+                    .ok_or("The source space is missing.")?;
+                let mut space = original.clone();
+                space.name = format!("Quests from {} ({})", original.name, original.id);
+                space.id = Self::new_id("space", &original.id, &quest.id, &mut space_ids);
+                self.new_spaces.entry(original.id.clone()).or_insert(space)
+            };
+            let id = Self::new_id("quest", &quest.space_id, &quest.id, &mut quest_ids);
+            self.new_ids.insert(id.clone());
+            replacements.insert(
+                (quest.space_id.clone(), quest.id.clone()),
+                (space.id.clone(), id.clone()),
+            );
+            quest.space_id.clone_from(&space.id);
+            quest.id = id;
+        }
+        for (space, mark) in &mut self.marks {
+            if let Some((new_space, id)) = replacements.get(&(space.clone(), mark.quest_id.clone()))
+            {
+                space.clone_from(new_space);
+                mark.quest_id.clone_from(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn new_id(kind: &str, space: &str, quest: &str, used: &mut BTreeSet<String>) -> String {
+        for index in 0_u64.. {
+            let bytes = Sha256::digest(format!(
+                "fini/migration/33\0{kind}\0{space}\0{quest}\0{index}"
+            ));
+            let mut id = [0; 16];
+            id.copy_from_slice(&bytes[..16]);
+            let id = uuid::Builder::from_custom_bytes(id).into_uuid().to_string();
+            if used.insert(id.clone()) {
+                return id;
+            }
+        }
+        unreachable!()
+    }
+
+    fn write_rows(&self, conn: &mut SqliteConnection) -> Result<(), String> {
+        for space in self.new_spaces.values() {
+            diesel::insert_into(spaces::table)
+                .values((
+                    spaces::id.eq(&space.id),
+                    spaces::name.eq(&space.name),
+                    spaces::item_order.eq(space.item_order),
+                    spaces::created_at.eq(&space.created_at),
+                ))
+                .execute(conn)
+                .map_err(|error| error.to_string())?;
+        }
+        for key in self
+            .old_ids
+            .iter()
+            .map(|id| LoroSpaceDocDataSource::old_quest_key(id))
+            .chain(
+                self.new_ids
+                    .iter()
+                    .map(|id| ReminderRepository::due_reminder_key(id)),
+            )
+        {
+            diesel::insert_into(settings::table)
+                .values((settings::key.eq(key), settings::value.eq("1")))
+                .execute(conn)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
 impl<'a> QuestDocsImport<'a> {
     const VERSION: &'static str = "00000000000033";
     const FOLDER: &'static str = ".fini-migration-33-";
@@ -738,8 +926,11 @@ impl<'a> QuestDocsImport<'a> {
             }
             conn.run_migrations(&pending)
                 .map_err(|error| error.to_string())?;
-            if imports_quests {
-                self.write_quest_spaces(conn)?;
+            if let Some(files) = record.as_ref().filter(|_| imports_quests) {
+                let old = self.data_dir.join(&files.folder).join("old-spaces");
+                let plan = QuestDocsPlan::read(conn, &old)?;
+                plan.write_rows(conn)?;
+                self.write_quest_spaces(conn, &plan)?;
             }
             DbPool::compare_foreign_keys(conn, &before)?;
             Ok(record)
@@ -825,13 +1016,26 @@ impl<'a> QuestDocsImport<'a> {
         Ok(())
     }
 
-    fn write_quest_spaces(&self, conn: &mut SqliteConnection) -> Result<(), String> {
+    fn write_quest_spaces(
+        &self,
+        conn: &mut SqliteConnection,
+        plan: &QuestDocsPlan,
+    ) -> Result<(), String> {
         let source = LoroSpaceDocDataSource::new(self.data_dir)?;
+        let mut expected = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for quest in &plan.quests {
+            expected
+                .entry(&quest.space_id)
+                .or_default()
+                .insert(&quest.id);
+        }
         for row in list_old_spaces(conn)? {
             let numbers = source.quest_numbers(&row.id)?;
             let quests = source.list_quests(&row.id)?;
             if quests.len() != numbers.len()
                 || quests.iter().any(|quest| !numbers.contains_key(&quest.id))
+                || numbers.keys().map(String::as_str).collect::<BTreeSet<_>>()
+                    != expected.remove(row.id.as_str()).unwrap_or_default()
             {
                 return Err("The quests do not agree with the space.".into());
             }
@@ -846,6 +1050,9 @@ impl<'a> QuestDocsImport<'a> {
                 .execute(conn)
                 .map_err(|error| error.to_string())?;
             }
+        }
+        if !expected.is_empty() {
+            return Err("A quest has no space row.".into());
         }
         Ok(())
     }
@@ -1021,49 +1228,20 @@ impl<'a> QuestDocsImport<'a> {
     }
 
     fn write_docs(conn: &mut SqliteConnection, old: &Path, next: &Path) -> Result<(), String> {
-        let rows = list_old_spaces(conn)?;
+        let plan = QuestDocsPlan::read(conn, old)?;
         let source = LoroSpaceDocDataSource::new(next)?;
-        let ids: BTreeSet<_> = rows.iter().map(|row| row.id.as_str()).collect();
-        for entry in fs::read_dir(old).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            if !entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| ids.contains(name))
-            {
-                return Err("A space folder has no SQLite row. Fini did not change it.".into());
-            }
-        }
         fs::create_dir(next.join("spaces")).map_err(|error| error.to_string())?;
         fs::create_dir(next.join("quests")).map_err(|error| error.to_string())?;
-        let mut quests = Vec::new();
-        let mut marks = Vec::new();
-        for row in rows {
-            let mut parts = Path::new(&row.id).components();
-            if row.id.contains(['/', '\\', ':', '\0'])
-                || !matches!(parts.next(), Some(Component::Normal(_)))
-                || parts.next().is_some()
-            {
-                return Err("Invalid space ID in SQLite.".into());
-            }
-            let doc = Self::read_doc(&old.join(&row.id))?;
-            let (space, space_quests, days) = Archive::read_space_doc(&row.id, &doc)?;
-            let ids: BTreeSet<_> = space_quests.iter().map(|quest| &quest.id).collect();
-            if days.iter().any(|day| !ids.contains(&day.quest_id)) {
-                return Err("An occurrence has no quest in its space.".into());
-            }
-            source.create_space(&space)?;
-            quests.extend(space_quests);
-            marks.extend(days.into_iter().map(|day| (space.id.clone(), day)));
+        for space in plan.spaces.iter().chain(plan.new_spaces.values()) {
+            source.create_space(space)?;
         }
         // File publication keeps the old space documents, with all values and marks.
-        let selected = Archive::select_quests(&quests, &marks, true)?;
         let mut placements = BTreeMap::new();
-        for quest in &selected {
+        for quest in &plan.quests {
             source.create_quest(&quest.space_id, quest)?;
             placements.insert(&quest.id, &quest.space_id);
         }
-        for (space, day) in marks {
+        for (space, day) in plan.marks {
             if placements.get(&day.quest_id) == Some(&&space) {
                 source.write_occurrence(&space, &day)?;
             }

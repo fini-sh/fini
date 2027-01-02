@@ -338,6 +338,17 @@ impl LoroSpaceDocDataSource {
         format!("quest.device.{id}")
     }
 
+    pub(crate) fn old_quest_key(id: &str) -> String {
+        format!("quest.id-unavailable.{id}")
+    }
+
+    pub(crate) fn quest_id_is_unavailable(
+        db: &mut dyn DbSession,
+        id: &str,
+    ) -> Result<bool, String> {
+        Ok(db.find_setting(&Self::old_quest_key(id))?.is_some())
+    }
+
     fn quest_device_number_key(id: &str) -> String {
         format!("{QUEST_DEVICE_NUMBER}{id}")
     }
@@ -461,7 +472,8 @@ impl LoroSpaceDocDataSource {
             return self.quests.write(quest, Some(db));
         }
         let key = Self::quest_device_key(&quest.id);
-        if db.quest_is_removed(&quest.id, space)?
+        if Self::quest_id_is_unavailable(db, &quest.id)?
+            || db.quest_is_removed(&quest.id, space)?
             || db.find_setting(&key)?.is_some()
             || db
                 .find_setting(&Self::quest_device_number_key(&quest.id))?
@@ -953,7 +965,7 @@ impl LoroSpaceDocDataSource {
             let mut old_spaces = None;
             let mut old_quests = BTreeMap::new();
             for (id, number, native) in quests {
-                if db.quest_is_removed(&id, space)? {
+                if Self::quest_id_is_unavailable(db, &id)? || db.quest_is_removed(&id, space)? {
                     continue;
                 }
                 let owner = db.find_setting(&Self::quest_device_key(&id))?;
