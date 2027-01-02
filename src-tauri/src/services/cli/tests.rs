@@ -1166,6 +1166,32 @@ fn run_quest_command(ctx: &CliContext, args: &[&str]) -> CliResult<Value> {
     }
 }
 
+#[test]
+fn quest_update_due_restores_the_due_reminder() {
+    use crate::repositories::LocalWrite;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = DbPool::open_for_test(&dir.path().join("fini.db"));
+    let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(pool.clone()));
+    let ctx = CliContext::from_pool(pool, dir.path().to_path_buf())
+        .unwrap_or_else(|error| panic!("{}", error.message));
+    let quest = run_quest_command(&ctx, &["create", "--title", "Pack"])
+        .unwrap_or_else(|error| panic!("{}", error.message));
+    let id = quest["id"].as_str().unwrap();
+    db.write_transaction(|db| {
+        db.write(LocalWrite::Setting(
+            ReminderRepository::due_reminder_key(id),
+            "1".into(),
+        ))
+    })
+    .unwrap();
+
+    run_quest_command(&ctx, &["update", "--id", id, "--due", "2099-01-02"])
+        .unwrap_or_else(|error| panic!("{}", error.message));
+
+    assert_eq!(ctx.reminders.list(id).unwrap().len(), 1);
+}
+
 /// `fini quest update` checks the move before it writes fields.
 /// An invalid move leaves the title and the repeating day unchanged.
 #[test]
