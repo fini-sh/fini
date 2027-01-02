@@ -32,6 +32,7 @@ pub enum LocalWrite {
     Mapping(SpaceMapping),
     DeleteMapping(String, String),
     Setting(String, String),
+    DeleteSetting(String),
     Snooze(NotificationSnooze),
     DeleteSnooze(String),
 }

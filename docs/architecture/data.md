@@ -253,6 +253,9 @@ This mapping does not combine local spaces.
 
 Quest and occurrence conflicts have separate local-or-backup choices. Import
 keeps moved-away records and rejects restoration of a moved source ID.
+When a mapped quest has no local record, the comparison and import both
+reject its ID if the quest document conversion made that ID unavailable.
+The CLI option `--force` does not override this check.
 
 Import writes values as new document edits through repositories, so imported
 changes can sync. It does not replace live documents with archived snapshots.
@@ -296,10 +299,15 @@ other records have valid deletion times. The old backup writer could update
 the current space and set a deletion time in the old space without making
 their values or marks the same. The conversion keeps the old space files
 unchanged and uses only the live space's values and marks in current storage.
-A quest move record for that ID prevents selection. Two live records do not
-identify one current space, even when their values agree. If the rule cannot
-select one record, stop before changing source data. The conversion uses the
-existing [migration history](../db.md#migration-33).
+A quest move record for that ID prevents selection. If exactly two live
+records have the same ID and no move uses it, the conversion keeps both.
+It gives each quest a new ID and puts it in a new space with no sync mappings.
+There is one new space for each source space with these quests. Each quest
+keeps the values and occurrence marks from its source space. The old ID
+becomes unavailable, and the conversion does not assign its device references
+to either new quest. If neither rule can resolve the records, the conversion
+stops before changing source data. The conversion uses the existing
+[migration history](../db.md#migration-33).
 
 Interrupted installation or migration requires a durable ownership record for
 that database and migration. New installations retain the original space seed

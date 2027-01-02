@@ -166,6 +166,8 @@ struct Sessions {
     /// Frames that wait for the next session with each peer.
     pending_frames: HashMap<String, Vec<SessionCommand>>,
     peer_version_vectors: HashMap<(String, String), Vec<u8>>,
+    /// Last local vector and send time for an unequal comparison.
+    last_update: HashMap<(String, String), (Arc<[u8]>, Instant)>,
     incoming_updates: Vec<PeerSpaceUpdates>,
     pending_updates: HashMap<String, (state::SpaceState, bool)>,
     incoming_vectors: Vec<(String, String, Vec<u8>)>,
@@ -634,6 +636,15 @@ impl SpaceSyncService {
             let key = (peer_device_id.to_string(), kind);
             if sessions.running.contains_key(&key) {
                 return false;
+            }
+            if !sessions
+                .running
+                .keys()
+                .any(|(peer, _)| peer == peer_device_id)
+            {
+                sessions
+                    .last_update
+                    .retain(|(peer, _), _| peer != peer_device_id);
             }
             sessions.running.insert(key, sender.clone());
             sessions
@@ -1516,14 +1527,43 @@ impl SpaceSyncService {
         let Some(equal) = self.docs.compare_peer_vector(space, bytes)? else {
             return Ok(());
         };
+        let key = (peer.to_string(), space.to_string());
+        let mut last_update = None;
         if equal {
             if record_synced {
                 self.mappings.record_synced(peer, space, &utc_now())?;
             }
+            let sent_update = self
+                .sessions
+                .lock()
+                .map_err(|error| error.to_string())?
+                .last_update
+                .contains_key(&key);
+            // An offer can arrive before the quest. Send it again when the vectors agree.
+            if sent_update {
+                self.send_vector(peer, space)?;
+            }
         } else {
+            let local = self.docs.version_vector(space)?;
+            {
+                let sessions = self.sessions.lock().map_err(|error| error.to_string())?;
+                // A peer can keep a quest that this device cannot import.
+                // Compare again at the normal interval, or when either vector changes.
+                if sessions
+                    .peer_version_vectors
+                    .get(&key)
+                    .is_some_and(|vector| vector == bytes)
+                    && sessions.last_update.get(&key).is_some_and(|(vector, at)| {
+                        vector.as_ref() == local && at.elapsed() < COMPARE_INTERVAL
+                    })
+                {
+                    return Ok(());
+                }
+            }
             let (vector, updates) = self.docs.export_peer_updates(space, bytes)?;
+            let vector: Arc<[u8]> = vector.into();
+            last_update = Some((Arc::clone(&vector), Instant::now()));
             if !updates.is_empty() {
-                let vector: Arc<[u8]> = vector.into();
                 let update_id = uuid::Uuid::new_v4().to_string();
                 let chunk_len = crate::services::channel_service::iroh_link::MAX_FRAME_LEN / 2;
                 for (index, chunk) in updates.chunks(chunk_len).enumerate() {
@@ -1544,11 +1584,15 @@ impl SpaceSyncService {
             }
             self.send_vector(peer, space)?;
         }
-        self.sessions
-            .lock()
-            .map_err(|error| error.to_string())?
-            .peer_version_vectors
-            .insert((peer.to_string(), space.to_string()), bytes.to_vec());
+        {
+            let mut sessions = self.sessions.lock().map_err(|error| error.to_string())?;
+            if let Some(last_update) = last_update {
+                sessions.last_update.insert(key.clone(), last_update);
+            } else {
+                sessions.last_update.remove(&key);
+            }
+            sessions.peer_version_vectors.insert(key, bytes.to_vec());
+        }
         self.bus.publish(Event::SyncQueueChanged);
         Ok(())
     }
@@ -1612,9 +1656,11 @@ impl SpaceSyncService {
                 });
             }
             *published = true;
-            if before.vectors != after.vectors {
-                self.wake();
+            // No new vector to send. The next comparison can still retry.
+            if before.vectors == after.vectors {
+                return Ok(());
             }
+            self.wake();
         }
         self.mappings.record_synced(peer, space, &utc_now())?;
         self.bus.publish(Event::SyncQueueChanged);

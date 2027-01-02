@@ -1209,6 +1209,148 @@ async fn peers_share_a_quest_with_an_old_copy_in_the_same_update() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn peers_do_not_repeat_unchanged_updates_for_an_old_quest_id() {
+    use crate::repositories::db_data_source::LocalWrite;
+
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [a, b] = dirs.each_ref().map(|dir| Fixture::open(dir.path()));
+    for (fixture, other) in [(&a, &b), (&b, &a)] {
+        let peer = fixture.peer(
+            &other.service.identity.device_id,
+            &other.service.identity.endpoint_id,
+        );
+        fixture.pin(&peer);
+        fixture
+            .service
+            .mappings
+            .start(peer.device_id, &["1".into()])
+            .unwrap();
+    }
+    let old = new_quest("old-quest");
+    let shared = new_quest("shared-quest");
+    let db = a.service.spaces.local_data();
+    db.write_transaction(|db| {
+        db.write(LocalWrite::Setting(
+            LoroSpaceDocDataSource::old_quest_key(&old.id),
+            "1".into(),
+        ))
+    })
+    .unwrap();
+    b.service.docs.create_quest("1", &old).unwrap();
+    b.service.docs.create_quest("1", &shared).unwrap();
+    let mut private = new_quest("private-quest");
+    private.space_id = "2".into();
+    a.service.docs.create_quest("2", &private).unwrap();
+    let private_vector = a.service.docs.version_vector("2").unwrap();
+    let mut edited = shared.clone();
+    edited.title = "Shared quest edit".into();
+    let mut updates = 0;
+    let mut received_both = false;
+    assert!(
+        a.in_session(&b, None, async {
+            let end = tokio::time::Instant::now() + Duration::from_millis(750);
+            while tokio::time::Instant::now() < end {
+                for update in &a.service.sessions.lock().unwrap().incoming_updates {
+                    let data: serde_json::Value = serde_json::from_slice(&update.bytes).unwrap();
+                    let ids: BTreeSet<_> = data[3]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|quest| quest[0].as_str())
+                        .collect();
+                    received_both |= ids == BTreeSet::from([old.id.as_str(), shared.id.as_str()]);
+                    updates += 1;
+                }
+                a.service.compare().unwrap();
+                b.service.compare().unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(a.service.quests.get(&shared.id).unwrap(), shared);
+
+            // Test the next comparison without waiting for the whole interval.
+            assert!(a
+                .service
+                .sessions
+                .lock()
+                .unwrap()
+                .incoming_updates
+                .is_empty());
+            b.service
+                .sessions
+                .lock()
+                .unwrap()
+                .last_update
+                .get_mut(&(a.service.identity.device_id.clone(), "1".into()))
+                .unwrap()
+                .1 = Instant::now() - COMPARE_INTERVAL;
+            a.service
+                .send_vector(&b.service.identity.device_id, "1")
+                .unwrap();
+            loop {
+                b.service.compare().unwrap();
+                if !a
+                    .service
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .incoming_updates
+                    .is_empty()
+                {
+                    a.service.compare().unwrap();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            b.service.docs.update_quest("1", &edited).unwrap();
+            b.service
+                .send_vector(&a.service.identity.device_id, "1")
+                .unwrap();
+            a.compare_until(&b, || {
+                a.service
+                    .quests
+                    .get(&edited.id)
+                    .is_ok_and(|quest| quest == edited)
+            })
+            .await;
+        })
+        .await
+    );
+    assert!(
+        received_both,
+        "The peer did not receive both quests in one update."
+    );
+    assert!((1..=2).contains(&updates), "Received {updates} updates.");
+    assert!(
+        !a.service
+            .queue_summary(b.service.identity.device_id.clone())
+            .unwrap()
+            .synced
+    );
+    assert!(
+        !b.service
+            .queue_summary(a.service.identity.device_id.clone())
+            .unwrap()
+            .synced
+    );
+
+    drop(a);
+    let a = Fixture::open(dirs[0].path());
+    assert_eq!(a.service.docs.list_quests("1").unwrap(), [edited]);
+    assert_eq!(a.service.docs.version_vector("2").unwrap(), private_vector);
+    assert!(b.service.quests.find_stored(&private.id).unwrap().is_none());
+    assert!(db
+        .read(|db| db.list_quest_removals("1"))
+        .unwrap()
+        .is_empty());
+    assert!(b.service.quests.find_stored(&old.id).unwrap().is_some());
+    assert_ne!(
+        a.service.docs.version_vector("1").unwrap(),
+        b.service.docs.version_vector("1").unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn peers_keep_a_purge_and_receive_a_separate_edit() {
     let a = Fixture::new();
     let b = Fixture::new();

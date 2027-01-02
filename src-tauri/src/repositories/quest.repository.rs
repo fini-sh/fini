@@ -1,6 +1,4 @@
-#[cfg(feature = "cli-plane")]
-use super::ReminderRepository;
-use super::{DbDataSource, DbSession, LocalWrite, SpaceDocDataSource};
+use super::{DbDataSource, DbSession, LocalWrite, ReminderRepository, SpaceDocDataSource};
 use crate::models::checklist;
 use crate::models::*;
 use crate::services::db::utc_now;
@@ -458,6 +456,7 @@ impl QuestRepository {
                     occurrences: Vec::new(),
                     removed_occurrences: Vec::new(),
                     restore_should_focus: false,
+                    due_reminder_only: false,
                 })
             };
             self.docs.write_quest_edit(&source, id, &mut edit, db)?;
@@ -826,6 +825,7 @@ impl QuestRepository {
                     occurrences: Vec::new(),
                     removed_occurrences: Vec::new(),
                     restore_should_focus: false,
+                    due_reminder_only: false,
                 })
             },
             db,
@@ -941,6 +941,7 @@ impl QuestRepository {
                 occurrences: Vec::new(),
                 removed_occurrences: Vec::new(),
                 restore_should_focus: false,
+                due_reminder_only: false,
             });
         }
         if patch.is_quest_space() {
@@ -950,9 +951,15 @@ impl QuestRepository {
                 occurrences: Vec::new(),
                 removed_occurrences: Vec::new(),
                 restore_should_focus: false,
+                due_reminder_only: false,
             });
         }
         self.db.write_transaction(|db| {
+            let due_reminder_key = ReminderRepository::due_reminder_key(id);
+            let update_due_reminder = (!matches!(patch.due, QuestFieldPatch::Unchanged)
+                || !matches!(patch.due_time, QuestFieldPatch::Unchanged)
+                || !matches!(patch.repeat_rule, QuestFieldPatch::Unchanged))
+                && db.find_setting(&due_reminder_key)?.is_some();
             let mut patch = Some(patch);
             let mut result = None;
             let mut edit = |quest: &Quest, marks: &[QuestOccurrence]| {
@@ -963,6 +970,10 @@ impl QuestRepository {
                 validate_optional_metadata(patch.input.energy, patch.input.priority)?;
                 let (change, day) = Self::quest_change(quest, marks, patch, scope, period_key)?;
                 let mut shown = change.clone();
+                shown.due_reminder_only = update_due_reminder
+                    && change.quest == *quest
+                    && change.removed_occurrences.is_empty()
+                    && change.occurrences.iter().all(|mark| marks.contains(mark));
                 let repeats = RepeatingQuest::new(quest, marks).is_some();
                 let mut updated_marks = Vec::new();
                 if repeats || RepeatRule::parse(change.quest.repeat_rule.as_deref()).is_some() {
@@ -988,6 +999,9 @@ impl QuestRepository {
             };
             self.docs.write_quest_edit(&source, id, &mut edit, db)?;
             let (mut result, quest, marks) = result.ok_or("Fini did not read the quest edit.")?;
+            if update_due_reminder {
+                db.write(LocalWrite::DeleteSetting(due_reminder_key))?;
+            }
             if result.restore_should_focus {
                 db.write(LocalWrite::FocusHistory(Self::focus_history_entry(
                     id, &source, "restore", None,
@@ -1014,6 +1028,7 @@ impl QuestRepository {
             occurrences: Vec::new(),
             removed_occurrences: Vec::new(),
             restore_should_focus: false,
+            due_reminder_only: false,
         };
 
         match patch.input.status.as_deref() {
@@ -1134,6 +1149,7 @@ impl QuestRepository {
             occurrences,
             removed_occurrences: Vec::new(),
             restore_should_focus,
+            due_reminder_only: false,
         })
     }
     fn closed_occurrence(
@@ -1251,6 +1267,7 @@ impl QuestRepository {
             removed_occurrences,
             quest_row_changed,
             restore_should_focus: false,
+            due_reminder_only: false,
         })
     }
 
@@ -1295,4 +1312,5 @@ pub struct QuestChange {
     pub occurrences: Vec<QuestOccurrence>,
     pub removed_occurrences: Vec<String>,
     pub restore_should_focus: bool,
+    pub due_reminder_only: bool,
 }
