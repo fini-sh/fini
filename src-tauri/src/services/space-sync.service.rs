@@ -157,6 +157,8 @@ pub enum SpaceResolutionMode {
     UseExisting,
 }
 
+type LastUpdate = (Arc<[u8]>, Instant);
+
 /// The sessions running now, the frames waiting for a session, and the
 /// frames that arrived and wait for a tick.
 #[derive(Default)]
@@ -167,7 +169,7 @@ struct Sessions {
     pending_frames: HashMap<String, Vec<SessionCommand>>,
     peer_version_vectors: HashMap<(String, String), Vec<u8>>,
     /// Last local vector and send time for an unequal comparison.
-    last_update: HashMap<(String, String), (Arc<[u8]>, Instant)>,
+    last_update: HashMap<(String, String), LastUpdate>,
     incoming_updates: Vec<PeerSpaceUpdates>,
     pending_updates: HashMap<String, (state::SpaceState, bool)>,
     incoming_vectors: Vec<(String, String, Vec<u8>)>,
